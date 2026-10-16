@@ -58,6 +58,28 @@ except Exception:  # noqa: BLE001
     FP4GroupedWeight, fp4_grouped_linear, quantize_fp8_grouped_to_fp4 = None, None, None
 
 
+# ----------------------------------------------------------------------------- compute dtypes
+# CDT is what activations, caches and dequantised weights are held in: bf16 where there are bf16
+# tensor cores, fp16 on Volta/Turing (engine/caps.py decides, DSV41_DTYPE overrides). RDT is the
+# residual stream's: fp16's 65504 ceiling is within reach of the hyper-connection streams, so on
+# an fp16 device the residual stays fp32 and only the sublayer inputs are cast down.
+try:
+    import sys as _sys
+    _sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "engine"))
+    import caps as _caps  # noqa: E402
+
+    CDT = _caps.compute_dtype()
+except Exception:  # pragma: no cover - no engine/ next to tools/
+    CDT = torch.bfloat16
+RDT = torch.float32 if CDT == torch.float16 else CDT
+# Volta/Turing: the dense fp8 projections go to the CUDA GEMVs of tools/fp8_linear_sm70.py (or a
+# transient dequant + cuBLAS above their row limit); the bf16 Triton kernels cannot run there.
+SM70 = torch.cuda.is_available() and torch.cuda.get_device_capability()[0] < 8
+if SM70:
+    from fp8_linear_sm70 import MAX_TOKENS as SM70_MAX_TOKENS  # noqa: E402
+    from fp8_linear_sm70 import fp8_grouped_linear_sm70, fp8_linear_sm70  # noqa: E402
+
+
 # --------------------------------------------------------------------------- dense FP4 opt-in
 # DSV41_DENSE_FP4 selects which groups of dense projections are re-quantized from their stored fp8
 # (e4m3 + UE8M0 32x32 block scales) to fp4 (E2M1 + one UE8M0 scale per 32 K weights of a row) when
@@ -153,7 +175,7 @@ def dequant_fp8_block(weight: torch.Tensor, scale: torch.Tensor, block: int = 32
     n, k = weight.shape
     s = e8m0_to_float(scale)
     s = s.repeat_interleave(block, 0)[:n].repeat_interleave(block, 1)[:, :k]
-    return (weight.to(torch.float32) * s).to(torch.bfloat16)
+    return (weight.to(torch.float32) * s).to(CDT)
 
 
 def dequant_fp4_packed(weight_i8: torch.Tensor, scale: torch.Tensor, group: int = 32) -> torch.Tensor:
@@ -165,7 +187,7 @@ def dequant_fp4_packed(weight_i8: torch.Tensor, scale: torch.Tensor, group: int 
     tab = FP4_TABLE.to(x.device)
     vals = torch.stack([tab[low.long()], tab[high.long()]], dim=-1).flatten(1)  # [N, K]
     s = e8m0_to_float(scale).repeat_interleave(group, 1)  # [N, K]
-    return (vals * s).to(torch.bfloat16)
+    return (vals * s).to(CDT)
 
 
 def act_qdq_fp8(x: torch.Tensor, block: int = 32) -> torch.Tensor:
@@ -177,7 +199,7 @@ def act_qdq_fp8(x: torch.Tensor, block: int = 32) -> torch.Tensor:
     amax = xf.abs().amax(dim=1, keepdim=True).clamp_min(1e-4)
     s = torch.exp2(torch.ceil(torch.log2(amax / 448.0)))
     y = (xf / s).clamp(-448.0, 448.0).to(torch.float8_e4m3fn).float() * s
-    return y.reshape(shape).to(torch.bfloat16)
+    return y.reshape(shape).to(CDT)
 
 
 def fp4_qdq(x: torch.Tensor, group: int, scale_dtype: str) -> torch.Tensor:
@@ -297,7 +319,7 @@ class LayerWeights:
         dev = device
 
         def bf(name):
-            return get(p + name).to(dev).to(torch.bfloat16)
+            return get(p + name).to(dev).to(CDT)
 
         def f32(name):
             return get(p + name).to(dev).to(torch.float32)
@@ -373,8 +395,14 @@ def wo_a_proj(o: torch.Tensor, w, tiled: bool = False) -> torch.Tensor:
     if FP4GroupedWeight is not None and isinstance(w, FP4GroupedWeight):
         if o.size(0) <= 16 or os.environ.get("DSV41_FP4_DENSE_PREFILL", "kernel") == "kernel":
             return fp4_grouped_linear(o, w)
-        return torch.einsum("sgd,grd->sgr", o.to(torch.bfloat16), w.dequant())
+        return torch.einsum("sgd,grd->sgr", o.to(CDT), w.dequant())
     if FP8GroupedWeight is not None and isinstance(w, FP8GroupedWeight):
+        if CDT == torch.float32:  # the exact oracle: dequantise and multiply in fp32
+            return torch.einsum("sgd,grd->sgr", o.float(), w.dequant(torch.float32))
+        if SM70:
+            if o.size(0) <= SM70_MAX_TOKENS:
+                return fp8_grouped_linear_sm70(o, w)
+            return torch.einsum("sgd,grd->sgr", o.to(CDT), w.dequant(CDT))
         return fp8_grouped_linear(o, w)
     fn = (lambda t: torch.einsum("sgd,grd->sgr", t, w))
     return tiled_rows(fn, o) if tiled else fn(o)
@@ -421,14 +449,14 @@ def make_head(t: torch.Tensor):
         return t.float()
     fmt = head_fmt()
     if fmt == "bf16":
-        return t.to(torch.bfloat16)
+        return t.to(CDT)
     if fmt == "fp8":
         if quantize_to_fp8 is None:
             raise RuntimeError("DSV41_HEAD_FMT=fp8 but tools/fp8_linear.py could not be imported")
-        return quantize_to_fp8(t.to(torch.bfloat16))
+        return quantize_to_fp8(t.to(CDT))
     if quantize_to_fp4 is None:
         raise RuntimeError("DSV41_HEAD_FMT=fp4 but tools/fp4_linear.py could not be imported")
-    return quantize_to_fp4(t.to(torch.bfloat16))
+    return quantize_to_fp4(t.to(CDT))
 
 
 def _head_blocked(x: torch.Tensor, head, rows: int = 16384) -> torch.Tensor:
@@ -443,7 +471,7 @@ def _head_blocked(x: torch.Tensor, head, rows: int = 16384) -> torch.Tensor:
     one read plus one write of the head per call."""
     N = head.shape[0]
     out = torch.empty(x.size(0), N, dtype=torch.float32, device=x.device)
-    xb = x.to(torch.bfloat16)
+    xb = x.to(CDT)
     for r0 in range(0, N, rows):
         r1 = min(r0 + rows, N)
         if FP4Weight is not None and isinstance(head, FP4Weight):
@@ -451,7 +479,7 @@ def _head_blocked(x: torch.Tensor, head, rows: int = 16384) -> torch.Tensor:
         else:
             sc = torch.exp2(head.s[r0 // 32:(r1 + 31) // 32].float() - 127.0)
             sc = sc.repeat_interleave(32, 0)[: r1 - r0].repeat_interleave(32, 1)[:, : head.K]
-            blk = (head.w[r0:r1].float() * sc).to(torch.bfloat16)
+            blk = (head.w[r0:r1].float() * sc).to(CDT)
             del sc
         out[:, r0:r1] = F.linear(xb, blk).float()
         del blk
@@ -470,11 +498,13 @@ def head_logits(x: torch.Tensor, head) -> torch.Tensor:
         M = x.numel() // x.shape[-1]
         if M > 16 and os.environ.get("DSV41_HEAD_PREFILL", "blocked") != "kernel":
             return _head_blocked(x.reshape(-1, x.shape[-1]), head).view(*x.shape[:-1], head.shape[0])
+        if SM70 and isinstance(head, FP8Weight):
+            return dense(x, head).float()
         fn = fp8_linear if isinstance(head, FP8Weight) else fp4_linear
-        return fn(x.to(torch.bfloat16), head).float()
+        return fn(x.to(CDT), head).float()
     if head.dtype == torch.float32:
         return mm(x.float(), head)
-    return mm(x.to(torch.bfloat16), head).float()
+    return mm(x.to(CDT), head).float()
 
 
 def mm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
@@ -545,8 +575,14 @@ def dense(x: torch.Tensor, w) -> torch.Tensor:
     if FP4Weight is not None and isinstance(w, FP4Weight):
         if x.numel() // x.shape[-1] <= 16 or os.environ.get("DSV41_FP4_DENSE_PREFILL", "kernel") == "kernel":
             return fp4_linear(x, w)
-        return F.linear(x.to(torch.bfloat16), w.dequant())
+        return F.linear(x.to(CDT), w.dequant())
     if FP8Weight is not None and isinstance(w, FP8Weight):
+        if CDT == torch.float32:
+            return F.linear(x.float(), w.dequant(torch.float32))
+        if SM70:
+            if x.numel() // x.shape[-1] <= SM70_MAX_TOKENS:
+                return fp8_linear_sm70(x, w)
+            return F.linear(x.to(CDT), w.dequant(CDT))
         if x.numel() // x.shape[-1] <= 16:
             return fp8_linear(x, w)
         return F.linear(x.to(torch.bfloat16), w.dequant())
@@ -581,7 +617,8 @@ def hc_mixes(x: torch.Tensor, hc_fn, hc_scale, hc_base, args: Args):
 
 
 def hc_pre(x: torch.Tensor, pre_mix: torch.Tensor) -> torch.Tensor:
-    return torch.sum(pre_mix.unsqueeze(-1) * x.float(), dim=1).to(x.dtype)
+    """[s, hc, d] residual streams -> the [s, d] sublayer input, in the compute dtype."""
+    return torch.sum(pre_mix.unsqueeze(-1) * x.float(), dim=1).to(CDT)
 
 
 def hc_post(x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
@@ -596,7 +633,7 @@ def hc_post(x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: t
     """
     mixed = torch.einsum("sij,sid->sjd", comb.float(), residual.float())
     y = post.unsqueeze(-1) * x.float().unsqueeze(1) + mixed
-    return y.type_as(x)
+    return y.to(residual.dtype)
 
 
 def router(x: torch.Tensor, w: LayerWeights, args: Args):
@@ -682,7 +719,7 @@ def attention(x: torch.Tensor, w: LayerWeights, st: SeqState, args: Args) -> tor
                 cutoff = T - T % ratio
                 ckv, score = ckv[:cutoff].unflatten(0, (-1, ratio)), score[:cutoff].unflatten(0, (-1, ratio))
                 latent = (ckv * score.softmax(dim=1)).sum(dim=1)
-                latent = rmsnorm(latent.to(torch.bfloat16), w.comp_norm, args.norm_eps)
+                latent = rmsnorm(latent.to(CDT), w.comp_norm, args.norm_eps)
             else:
                 latent = rmsnorm(F.linear(x, w.comp_wkv), w.comp_norm, args.norm_eps)
             n_c = latent.size(0)
@@ -703,7 +740,7 @@ def attention(x: torch.Tensor, w: LayerWeights, st: SeqState, args: Args) -> tor
     m = scores.amax(dim=-1, keepdim=True).clamp_min(-1e30)
     p = torch.exp(scores - m)
     denom = p.sum(-1, keepdim=True) + torch.exp(w.attn_sink[None, :, None] - m)
-    o = torch.einsum("thn,nd->thd", p / denom, kv_all.float()).to(torch.bfloat16)
+    o = torch.einsum("thn,nd->thd", p / denom, kv_all.float()).to(CDT)
     o = torch.cat([o[..., :-rd], apply_rotary(o[..., -rd:], freqs, inverse=True)], dim=-1)
 
     o = o.reshape(T, args.o_groups, -1)
@@ -715,7 +752,7 @@ def attention(x: torch.Tensor, w: LayerWeights, st: SeqState, args: Args) -> tor
 def engram_forward(h: torch.Tensor, rows: torch.Tensor, ew: EngramWeights, args: Args) -> torch.Tensor:
     """h: [T, hc, d]; rows: [T, 24, 256] float32 dequantized table rows (already scaled)."""
     T = h.size(0)
-    kv = qlinear(rows.reshape(T, -1).to(torch.bfloat16), ew.wkv)
+    kv = qlinear(rows.reshape(T, -1).to(CDT), ew.wkv)
     key, value = kv.split([args.hc_mult * args.dim, args.dim], dim=-1)
     key = key.float().view(T, args.hc_mult, args.dim)
     weight = ew.q_weight * ew.k_weight

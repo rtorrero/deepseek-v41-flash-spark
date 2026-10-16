@@ -98,10 +98,10 @@ class FP8Weight:
     def shape(self):
         return (self.N, self.K)
 
-    def dequant(self) -> torch.Tensor:
+    def dequant(self, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
         s = torch.exp2(self.s.float() - 127.0)
         s = s.repeat_interleave(32, 0)[: self.N].repeat_interleave(32, 1)[:, : self.K]
-        return (self.w.float() * s).to(torch.bfloat16)
+        return (self.w.float() * s).to(dtype)
 
 
 def quantize_to_fp8(ref: torch.Tensor, rows: int = 4096) -> FP8Weight:
@@ -185,12 +185,12 @@ class FP8GroupedWeight:
     def shape(self):
         return (self.G, self.R, self.K)
 
-    def dequant(self) -> torch.Tensor:
-        """[G, R, K] bf16 -- the tensor the old path held resident."""
+    def dequant(self, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+        """[G, R, K] -- the tensor the old path held resident."""
         s = torch.exp2(self.s.float() - 127.0)
         n = self.G * self.R
         s = s.repeat_interleave(32, 0)[:n].repeat_interleave(32, 1)[:, : self.K]
-        return (self.w.float() * s).to(torch.bfloat16).view(self.G, self.R, self.K)
+        return (self.w.float() * s).to(dtype).view(self.G, self.R, self.K)
 
 
 def fp8_grouped_linear(x: torch.Tensor, W: FP8GroupedWeight) -> torch.Tensor:

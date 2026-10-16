@@ -63,11 +63,11 @@ class IndexerWeights:
     def __init__(self, get, p: str, owns_k: bool, device: str):
         w, sc = get(p + "indexer.wq_b.weight").to(device), get(p + "indexer.wq_b.scale").to(device)
         self.wq_b = R.FP8Weight(w, sc) if (R.FP8Weight is not None and os.environ.get("DSV41_DENSE_FP8", "1") == "1") else R.dequant_fp8_block(w, sc)
-        self.weights_proj = get(p + "indexer.weights_proj.weight").to(device).to(torch.bfloat16)
+        self.weights_proj = get(p + "indexer.weights_proj.weight").to(device).to(R.CDT)
         self.owns_k = owns_k
         if owns_k:
-            self.wk = get(p + "indexer.wk.weight").to(device).to(torch.bfloat16)
-            self.k_norm = get(p + "indexer.k_norm.weight").to(device).to(torch.bfloat16)
+            self.wk = get(p + "indexer.wk.weight").to(device).to(R.CDT)
+            self.k_norm = get(p + "indexer.k_norm.weight").to(device).to(R.CDT)
 
 
 class Weights:
@@ -92,7 +92,7 @@ class Weights:
             return handles[f].get_tensor(name)
 
         t0 = time.time()
-        self.embed = get("embed.weight").to(device).to(torch.bfloat16)
+        self.embed = get("embed.weight").to(device).to(R.CDT)
         # bf16 (the stored dtype) unless DSV41_HEAD_FP32=1. The reference keeps the LM head in fp32
         # ("so the logits come out in fp32 directly"); the fast decode path already ran a bf16 copy
         # (fp32 accumulate, logits rounded to bf16), so with a bf16 head here the two paths use the
@@ -100,7 +100,7 @@ class Weights:
         # ... and, with DSV41_HEAD_FMT, in fp8 or fp4 instead: the head is read in full on every
         # decode step, so its stored format is worth as much as a dense projection group's.
         self.head = R.make_head(get("head.weight").to(device))
-        self.norm = get("norm.weight").to(device).to(torch.bfloat16)
+        self.norm = get("norm.weight").to(device).to(R.CDT)
         self.layers = []
         self.indexers = {}
         self.engram = {}
@@ -141,7 +141,7 @@ class MTPWeights:
         dev = device
 
         def bf(name):
-            return get(p + name).to(dev).to(torch.bfloat16)
+            return get(p + name).to(dev).to(R.CDT)
 
         def f32(name):
             return get(p + name).to(dev).to(torch.float32)
@@ -174,7 +174,7 @@ class MTPWeights:
             self.markov_embed = bf("markov_head.embed.weight")
             # fp32 once, for the same reason as the LM head: this one is applied once per drafted
             # token, i.e. five times per DSpark step.
-            self.markov_head = get(p + "markov_head.head.weight").to(dev).to(torch.bfloat16)
+            self.markov_head = get(p + "markov_head.head.weight").to(dev).to(R.CDT)
             self.conf_proj = get(p + "confidence_head.proj.weight").to(dev).float()
 
 
@@ -183,16 +183,16 @@ class Caches:
     def __init__(self, args: R.Args, max_seq: int, device: str):
         self.args, self.max_seq, self.device = args, max_seq, device
         d = args.head_dim
-        self.win = [torch.zeros(RING, d, dtype=torch.bfloat16, device=device) for _ in range(args.n_layers)]
-        self.mtp_win = [torch.zeros(RING, d, dtype=torch.bfloat16, device=device) for _ in range(3)]
+        self.win = [torch.zeros(RING, d, dtype=R.CDT, device=device) for _ in range(args.n_layers)]
+        self.mtp_win = [torch.zeros(RING, d, dtype=R.CDT, device=device) for _ in range(3)]
         self.ckv = {}
         self.ik = {}
         self.pending = {}  # ratio-2 sources: (kv fp32 [512], score fp32 [512]) of an unpaired position, or None
         for L in args.kv_source_layers:
             r = args.compress_ratios[L]
             n = max_seq // r + 1
-            self.ckv[L] = torch.zeros(n, d, dtype=torch.bfloat16, device=device)
-            self.ik[L] = torch.zeros(n, args.index_head_dim, dtype=torch.bfloat16, device=device)
+            self.ckv[L] = torch.zeros(n, d, dtype=R.CDT, device=device)
+            self.ik[L] = torch.zeros(n, args.index_head_dim, dtype=R.CDT, device=device)
             self.pending[L] = None
         self.len = 0  # number of valid positions
         # per-chunk memory for rollback of the compressor state
@@ -248,7 +248,7 @@ class Model:
         self.engram_rows = None  # callable (layer, hashes [T,24]) -> [T,24,256] float32
         self.hash_state = None  # reference NgramHashState
         if not act_quant:
-            R.act_qdq_fp8 = lambda x, block=32: x.to(torch.bfloat16)
+            R.act_qdq_fp8 = lambda x, block=32: x.to(R.CDT)
         self.stats = {"attn_s": 0.0, "moe_s": 0.0, "engram_s": 0.0, "tokens": 0}
         self.begin_prompt()
 
@@ -352,7 +352,7 @@ class Model:
                 kvt = torch.cat([kvt, kvt.new_zeros(B - n, *kvt.shape[1:])])
                 mt = torch.cat([mt, mt.new_zeros(B - n, mt.size(1))])
             outs.append(tile(qt, kvt, mt)[:n])
-        return torch.cat(outs).to(torch.bfloat16)
+        return torch.cat(outs).to(R.CDT)
 
     def _compressed(self, x, qr, w, L, S, T, pos, sh: Shared):
         """Produce/read the shared compressed KV for this chunk; run/reuse the indexer; return the
@@ -382,7 +382,7 @@ class Model:
                 if cut > 0:
                     g_kv = kvl[:cut].unflatten(0, (-1, r)); g_sc = sc[:cut].unflatten(0, (-1, r))
                     latent = (g_kv * g_sc.softmax(dim=1)).sum(dim=1)
-                    latent = R.rmsnorm(latent.to(torch.bfloat16), w.comp_norm, a.norm_eps)
+                    latent = R.rmsnorm(latent.to(R.CDT), w.comp_norm, a.norm_eps)
                     j0 = first // r
                 else:
                     latent, j0 = None, first // r
@@ -546,7 +546,7 @@ class Model:
         self._tap("moe_routed", L, routed); self._tap("moe_shared", L, shared)
         out = routed + shared
         self.stats["moe_s"] += time.perf_counter() - t0
-        return out.to(y.dtype)
+        return out.to(R.CDT)
 
     def block(self, h, pre_mix, w, L, S, sh, ring, freqs, prefill, store, arena, n_experts, mtp_extra=None,
               win_lo: int = 0):
@@ -664,7 +664,7 @@ class Model:
         t0 = time.perf_counter()
         hashes = self.hash_state(ids[None], S)[0] if self.hash_state is not None else None  # [T, 2, 24]
         self.stats["engram_s"] += time.perf_counter() - t0
-        h = self.W.embed[ids].unsqueeze(1).repeat(1, a.hc_mult, 1)
+        h = self.W.embed[ids].to(R.RDT).unsqueeze(1).repeat(1, a.hc_mult, 1)
         pre_mix = torch.zeros(T, a.hc_mult, device=self.dev)
         pre_mix[:, 0] = 1.0
         sh = Shared()
@@ -706,7 +706,7 @@ class Model:
         """Write the drafter's window KV for main positions S..S+M-1 from their main hiddens [M, 15360]."""
         a = self.args
         m0 = self.W.mtp[0]
-        main_x = R.rmsnorm(R.qlinear(main_hidden.to(torch.bfloat16), m0.main_proj), m0.main_norm, a.norm_eps)
+        main_x = R.rmsnorm(R.qlinear(main_hidden.to(R.CDT), m0.main_proj), m0.main_norm, a.norm_eps)
         M = main_x.size(0)
         pos = torch.arange(S, S + M, device=self.dev)
         rd = a.rope_head_dim
@@ -723,7 +723,7 @@ class Model:
         from engine.fastdecode import T_DRAFT as B   # DSV41_BLOCK, default the checkpoint's 5
         ids = torch.full((B,), 128799, dtype=torch.long, device=self.dev)
         ids[0] = tok
-        h = self.W.embed[ids].unsqueeze(1).repeat(1, a.hc_mult, 1)
+        h = self.W.embed[ids].to(R.RDT).unsqueeze(1).repeat(1, a.hc_mult, 1)
         pre_mix = torch.zeros(B, a.hc_mult, device=self.dev); pre_mix[:, 0] = 1.0
         S = last_main_pos + 1
         sh = Shared()
@@ -743,7 +743,7 @@ class Model:
         embeds = []
         for i in range(B):
             e = w.markov_embed[out[i]]  # [256]
-            bias = F.linear(e.to(torch.bfloat16)[None], w.markov_head).float()[0]  # [V]
+            bias = F.linear(e.to(R.CDT)[None], w.markov_head).float()[0]  # [V]
             lg = logits[i] + bias
             if temperature <= 0:
                 p = torch.zeros_like(lg); p[lg.argmax()] = 1.0
