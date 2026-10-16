@@ -107,6 +107,7 @@ class SM70Engine:
         else:
             per_layer = [hot_per_layer] * n
         log(f"hot experts per layer: {sorted(set(per_layer))} ({sum(per_layer)} of {n * 384})")
+        self.per_layer = per_layer
         hot = rank_hot(TRACE, n, per_layer)
         self.tier = TieredExperts(
             store,
@@ -212,6 +213,25 @@ class SM70Engine:
         }, traced
 
 
+    def _reset(self):
+        c = self.caches
+        c.len = 0
+        c._chunk_inputs.clear()
+        for L in c.pending:
+            c.pending[L] = None
+        self.model.begin_prompt()
+
+    @torch.inference_mode()
+    def teacher_forced(self, ids: list[int], n_prompt: int) -> torch.Tensor:
+        """log-softmax rows [len(ids) - n_prompt, V] (fp32, host) predicting ids[n_prompt:]."""
+        self._reset()
+        t = torch.tensor(ids, device=self.layer_dev[0])
+        rows = []
+        for s in range(0, len(ids), self.prefill_chunk):
+            lg, _ = self.model.forward(t[s : s + self.prefill_chunk], s, prefill=True, need_logits=True)
+            rows.append(torch.log_softmax(lg.float(), -1).cpu())
+        return torch.cat(rows)[n_prompt - 1 : len(ids) - 1]
+
     def _spec_loop(self, ids, logits, max_tokens, stop_ids):
         """Greedy DSpark: draft T-1 tokens after `tok`, verify [tok, drafts] in one block, keep the
         longest agreeing prefix plus the verifier's own next token, roll the caches back to it.
@@ -262,6 +282,9 @@ def main() -> int:
         "--lazy-cold", action="store_true", help="load cold experts on first use (fast start)"
     )
     ap.add_argument("--repeat", type=int, default=1)
+    ap.add_argument("--codebook-quality", type=int, metavar="BITS",
+                    help="FP4 vs a BITS-bit per-row codebook (3 = cb3) on the experts that would fit in "
+                         "VRAM in that format: teacher-forced agreement, KL, and free generation")
     ap.add_argument("--decode", default="graphs", choices=("graphs", "steps", "model", "spec"))
     ap.add_argument("--spec", action="store_true", help="load the DSpark drafter (needed for --decode spec)")
     ap.add_argument("--compare", help="comma-separated decode modes to run on each prompt, compared against the first")
@@ -285,6 +308,8 @@ def main() -> int:
         spec=args.spec or args.decode == "spec" or "spec" in (args.compare or ""),
     )
     tok = eng.tokenizer
+    if args.codebook_quality:
+        return codebook_quality(eng, args)
     prompts = [args.prompt]
     if args.prompts_file:
         prompts += [
@@ -315,6 +340,49 @@ def main() -> int:
                 rels = [float((x - y).norm() / y.norm()) for x, y in zip(lg, ref_lg)]
                 log(f"compare {mode} vs {modes[0]}: first {same} tokens identical of {len(ref_out)}; "
                     f"logit rel diff per step {[round(v, 4) for v in rels]}")
+    return 0
+
+
+def codebook_quality(eng: "SM70Engine", args) -> int:
+    tok = eng.tokenizer
+    prompts = [ln.rstrip("\n").replace("\\n", "\n") for ln in open(args.prompts_file) if ln.strip()]
+
+    def encode(p):
+        text = tok.apply_chat_template([{"role": "user", "content": p}], add_generation_prompt=True, tokenize=False)
+        return tok.encode(text, add_special_tokens=False)
+
+    base = []
+    for p in prompts:
+        ids = encode(p)
+        out, st, _ = eng.generate(ids, args.max_tokens, decode="graphs")
+        lp = eng.teacher_forced(ids + out, len(ids))
+        base.append((ids, out, lp))
+        log(f"FP4 {st['decode_tps']:.2f} tok/s: {tok.decode(out)!r}")
+    bits = args.codebook_quality
+    cb_bytes = {3: 14_454_784}.get(bits, EX.EXPERT_BYTES * (bits + 0.25) / 4.25)
+    per_layer = [min(384, int(c * EX.EXPERT_BYTES / cb_bytes)) for c in eng.per_layer]
+    targets = rank_hot(TRACE, eng.args.n_layers, per_layer)
+    t0 = time.time()
+    n = eng.tier.simulate_codebook(targets, bits)
+    log(f"{bits}-bit codebook on {n} experts (the {sorted(set(per_layer))} per layer that would fit in VRAM "
+        f"in that format, against {sorted(set(eng.per_layer))} at FP4) in {time.time() - t0:.0f}s")
+    agree_all, kl_all = [], []
+    for (ids, out, lp), p in zip(base, prompts):
+        lq = eng.teacher_forced(ids + out, len(ids))
+        tgt = torch.tensor(out)
+        agree = float((lq.argmax(-1) == lp.argmax(-1)).float().mean())
+        kl = float((lp.exp() * (lp - lq)).sum(-1).mean())
+        nll_p = float(-lp.gather(1, tgt[:, None]).mean())
+        nll_q = float(-lq.gather(1, tgt[:, None]).mean())
+        agree_all.append(agree)
+        kl_all.append(kl)
+        out_q, st, _ = eng.generate(ids, args.max_tokens, decode="graphs")
+        same = next((i for i, (x, y) in enumerate(zip(out_q, out)) if x != y), min(len(out_q), len(out)))
+        log(f"{p[:50]!r}: top-1 agreement {agree:.4f}, KL(FP4||cb) {kl:.4f}, NLL of the FP4 text "
+            f"{nll_p:.4f} -> {nll_q:.4f}; free generation identical for {same} of {len(out)} tokens, "
+            f"{st['decode_tps']:.2f} tok/s")
+        log(f"  cb: {tok.decode(out_q)!r}")
+    log(f"MEAN top-1 agreement {sum(agree_all) / len(agree_all):.4f}, KL {sum(kl_all) / len(kl_all):.4f}")
     return 0
 
 

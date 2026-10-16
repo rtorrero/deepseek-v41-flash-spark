@@ -139,6 +139,7 @@ class TieredExperts:
             self.arena[dev] = K.ExpertArena(max(1, len(keys)), dev)
             for i, k in enumerate(keys):
                 gpu_slot[k] = i
+        self.gpu_slot = gpu_slot
         self.lut = {}
         for L in range(self.n_layers):
             lut = torch.full((N_EXPERTS,), -1, dtype=torch.int32)
@@ -199,6 +200,33 @@ class TieredExperts:
         self.pin_idx = torch.empty(max_tokens * 8, dtype=torch.int64, pin_memory=True)
         self.pin_w = torch.empty(max_tokens * 8, dtype=torch.float32, pin_memory=True)
         self.pin_y = torch.empty(max_tokens * 5120, dtype=torch.float32, pin_memory=True)
+
+    # ------------------------------------------------------------------ quality experiments
+    @torch.no_grad()
+    def simulate_codebook(self, targets: dict[int, list[int]], bits: int = 3) -> int:
+        """Re-quantize the experts in `targets` in place to a `bits`-bit per-row codebook of the FP4
+        grid (engine/codebook_sim.py), wherever they live. The arithmetic is the packed format's
+        (cb3 at bits=3), so the FP4 kernels then compute what that format would; nothing is saved in
+        memory. Irreversible for this process. Returns the number of experts changed."""
+        from engine.codebook_sim import CodebookSim
+
+        sims = {}
+        done = 0
+        for L, experts in targets.items():
+            dev = self.layer_dev[L]
+            sim = sims.get(dev) or sims.setdefault(dev, CodebookSim(bits, dev))
+            for e in experts:
+                if (L, e) in self.gpu_slot:
+                    sim.requant_slot(self.arena[dev], self.gpu_slot[(L, e)])
+                else:
+                    slot = int(self.cpu_slot[L, e])
+                    for wn, sn in (("w1", "s1"), ("w2", "s2"), ("w3", "s3")):
+                        w = getattr(self.cpu_arena, wn)[slot]
+                        sc = getattr(self.cpu_arena, sn)[slot].to(dev)
+                        w.copy_(sim.requant_packed(w.to(dev), sc).cpu())
+                done += 1
+        torch.cuda.synchronize()
+        return done
 
     # ------------------------------------------------------------------ loading
     def _load_gpu(self, key: tuple[int, int], slot: int) -> None:

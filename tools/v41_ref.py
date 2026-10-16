@@ -575,6 +575,20 @@ def rmsnorm(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
     return (w.float() * xf).to(dtype)
 
 
+def _fp8_linear_blocked(x: torch.Tensor, w, rows: int = 4096) -> torch.Tensor:
+    """x @ dequant(w)^T in the compute dtype, dequantising `rows` output rows at a time: a whole
+    fp32 dequant of the larger projections is a 0.6 GB transient, which a GPU filled with experts
+    does not have."""
+    xc = x.to(CDT)
+    out = torch.empty(*x.shape[:-1], w.N, dtype=CDT, device=x.device)
+    for r0 in range(0, w.N, rows):
+        r1 = min(r0 + rows, w.N)
+        sc = torch.exp2(w.s[r0 // 32:(r1 + 31) // 32].float() - 127.0)
+        sc = sc.repeat_interleave(32, 0)[: r1 - r0].repeat_interleave(32, 1)[:, : w.K]
+        out[..., r0:r1] = F.linear(xc, (w.w[r0:r1].float() * sc).to(CDT))
+    return out
+
+
 def dense(x: torch.Tensor, w) -> torch.Tensor:
     """x @ w^T where w is a bf16 tensor, an FP8Weight (stored-format fp8 + ue8m0 block scales) or an
     FP4Weight (E2M1 codes + one ue8m0 scale per 32 K weights).
@@ -591,7 +605,7 @@ def dense(x: torch.Tensor, w) -> torch.Tensor:
         if SM70:
             if x.numel() // x.shape[-1] <= SM70_MAX_TOKENS:
                 return fp8_linear_sm70(x, w)
-            return F.linear(x.to(CDT), w.dequant(CDT))
+            return _fp8_linear_blocked(x, w)
         if x.numel() // x.shape[-1] <= 16:
             return fp8_linear(x, w)
         return F.linear(x.to(torch.bfloat16), w.dequant())
