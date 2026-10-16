@@ -40,6 +40,7 @@ from __future__ import annotations
 
 import os
 import sys
+from enum import StrEnum
 
 import torch
 import triton
@@ -53,6 +54,75 @@ from fp4_decode_triton import _decode_even_odd  # noqa: E402  (the SM70-safe dec
 from fp4_moe import (  # noqa: E402
     DIM, INTER, ExpertArena, build_routing, build_routing_small,
 )
+
+
+class MoeBackend(StrEnum):
+    """Which kernels run the routed experts.
+
+    CUDA is the decode path (`fp4_moe_sm70_cuda.cu`): a GEMV per weight row with the expert's bytes
+    streamed once, 450 GB/s on a V100 where the Triton `tl.dot` kernels reach 5-22. Triton stays for
+    prefill-sized calls, where a pair block is wide enough for the tensor cores to matter.
+    """
+
+    TRITON = "triton"
+    CUDA = "cuda"
+
+
+CUDA_MAX_PAIRS = 64  # above this the call is prefill-sized and goes to Triton
+_CUDA_EXT = None
+
+
+def _cuda_ext():
+    """JIT-build the CUDA decode kernels once per process (cached under TORCH_EXTENSIONS_DIR)."""
+    global _CUDA_EXT
+    if _CUDA_EXT is None:
+        from torch.utils.cpp_extension import load
+
+        here = os.path.dirname(os.path.abspath(__file__))
+        _CUDA_EXT = load(
+            name="fp4_moe_sm70_cuda",
+            sources=[os.path.join(here, "fp4_moe_sm70_cuda.cu")],
+            extra_cuda_cflags=["-O3", "--use_fast_math", "-gencode=arch=compute_70,code=sm_70"],
+            verbose=False,
+        )
+    return _CUDA_EXT
+
+
+def moe_forward_sm70_cuda(
+    x: torch.Tensor,
+    slots: torch.Tensor,
+    weights: torch.Tensor,
+    arena: ExpertArena,
+    swiglu_limit: float = 10.0,
+    tw: int = 1,
+) -> torch.Tensor:
+    """Decode-sized `moe_forward_sm70` on the CUDA kernels; same contract and summation order.
+
+    A negative slot is a pair this arena does not hold (the RAM tier's): it adds nothing here.
+    No host sync, so the call can be captured in a CUDA graph.
+
+    `tw` is how many pairs one pass over an expert serves (1, 2, 4 or 8). The inner loop is
+    FMA-bound on Volta, so wider passes cost more than the L2 re-reads they save: on a V100,
+    tw=1 is fastest at every T from 1 to 6 (380-415 GB/s at T<=2, ~300 at T=4-6).
+    """
+    assert x.dtype == torch.float16 and x.shape[1] == DIM and x.is_contiguous(), (
+        f"expected contiguous fp16 x [T, {DIM}], got {x.dtype} {tuple(x.shape)}")
+    T, K = slots.shape
+    assert weights.shape == (T, K)
+    P = T * K
+    sl = slots.reshape(-1)
+    if sl.dtype != torch.int32 or not sl.is_contiguous():
+        sl = sl.to(torch.int32).contiguous()
+    wgt = weights.reshape(-1)
+    if wgt.dtype != torch.float32 or not wgt.is_contiguous():
+        wgt = wgt.float().contiguous()
+    h = torch.empty((P, INTER), dtype=torch.float16, device=x.device)
+    parts = torch.empty((P, DIM), dtype=torch.float32, device=x.device)
+    _cuda_ext().moe_decode(
+        x, sl, wgt, arena.w1, arena.s1, arena.w3, arena.s3, arena.w2, arena.s2, h, parts,
+        K, float(swiglu_limit), tw,
+    )
+    return parts.view(K, T, DIM).sum(dim=0).to(torch.float16)
 
 # --------------------------------------------------------------------------- device helpers
 @triton.jit
@@ -284,8 +354,12 @@ def moe_forward_sm70(
     up_cfg: tuple[int, int, int] | None = None,
     down_cfg: tuple[int, int, int] | None = None,
     fold_scale: bool | None = None,
+    backend: MoeBackend | None = None,
 ) -> torch.Tensor:
     """x fp16 [T, 5120], slots int32 [T, K], weights fp32 [T, K] -> fp16 [T, 5120].
+
+    `backend=None` sends calls of up to `CUDA_MAX_PAIRS` pairs to the CUDA decode kernels and the
+    rest to Triton; the launch-config and `fold_scale` arguments apply to Triton only.
 
     Same contract and same summation order as `fp4_moe.moe_forward`; the differences are the
     decode, the dtype, and the inner loop's shape (`fold_scale`).
@@ -299,6 +373,10 @@ def moe_forward_sm70(
     T, K = slots.shape
     assert weights.shape == (T, K)
     P = T * K
+    if backend is None:
+        backend = MoeBackend.CUDA if P <= CUDA_MAX_PAIRS else MoeBackend.TRITON
+    if backend is MoeBackend.CUDA:
+        return moe_forward_sm70_cuda(x, slots, weights, arena, swiglu_limit)
     dev = x.device
     if fold_scale is None:
         fold_scale = arena_fold_ok(arena)

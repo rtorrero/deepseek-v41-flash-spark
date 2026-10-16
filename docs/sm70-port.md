@@ -257,6 +257,26 @@ free) with the UE8M0 scale folded into the weights. Folding is safe exactly when
 and a fallback to the group-accumulator path -- and `tools/test_fp4_decode.py` already demonstrates
 what happens when the fold is not safe.
 
+## The CUDA decode kernels (2026-10-16)
+
+`tools/fp4_moe_sm70_cuda.cu`, behind `fp4_moe_sm70.MoeBackend.CUDA` and the default for calls of up
+to 64 pairs. Decode is a GEMV, so these drop `tl.dot` entirely: one warp per weight row, each lane
+loads 16 B = one UE8M0 group, decodes through a 16-entry table and accumulates in fp32 with the
+scale on the group partial (no fold, no guard). A pair whose slot already appeared earlier in the
+call exits, so an expert is read once per launch; a negative slot contributes nothing, which is
+the hook for the RAM tier. No host sync: it captures in a CUDA graph.
+
+| T | distinct experts | ms | GB/s |
+|---:|---:|---:|---:|
+| 1 | 6 | 0.30 | 377 |
+| 2 | 11 | 0.49 | 420 |
+| 4 | 15 | 0.91 | 310 |
+| 6 | 21 | 1.35 | 292 |
+
+V100-PCIE-32GB, `tools/test_fp4_moe_sm70.py` section [4], against 5.5 GB/s for the Triton path on
+the same card. Serving more than one pair per pass over an expert (`tw` > 1) is slower at every T:
+the inner loop is FMA-bound, so the next step for the GPU tier is half2 math, not wider passes.
+
 ## Honest status
 
 * The decode, the CPU tier, the capability/dtype layer and the planner are **validated**: 107
@@ -265,8 +285,8 @@ what happens when the fold is not safe.
   regime without fitting anything.
 * The Triton decode is **written and unrun**. No driver, no `nvcc`, and no 510 GB of disk on the
   box this was written on.
-* The MoE kernels (`tools/fp4_moe_sm70.py`) are **ported and correct on the real card**, and
-  **36x slower than they need to be**; the section above says why and what the fix is.
+* The Triton MoE kernels are correct and slow (5.5 GB/s); decode-sized calls go to the CUDA
+  kernels above (290-420 GB/s), and Triton stays for prefill.
 * The bf16 -> fp16 sweep (B2) and the attention path (B5) are **not started**. `engine/caps.py`
   gives the sweep its single decision point (`DSV41_DTYPE`, resolving to fp16 on sm_70) and
   `tools/test_caps.py` guards the rule, but the 239 call sites still have to follow it, and the

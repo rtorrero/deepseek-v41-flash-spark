@@ -113,10 +113,59 @@ def rel_err(a: torch.Tensor, b: torch.Tensor) -> float:
     return ((a.float() - b.float()).abs().max() / b.float().abs().max().clamp_min(1e-30)).item()
 
 
+def cuda_decode_section(args, dev, gen, arena) -> None:
+    """[4] the CUDA decode kernels: the default for calls of up to CUDA_MAX_PAIRS pairs."""
+    print("\n[4] CUDA decode kernels (MoeBackend.CUDA)\n")
+    cuda = S.MoeBackend.CUDA
+    for T in (1, 2, 4, 6):
+        xs = (torch.randn(T, M.DIM, generator=gen, device=dev) * 0.5).to(torch.float16).contiguous()
+        sl, ww = routing(T, TOPK, arena.slots, gen, dev)
+        r16 = S.moe_forward_reference_dtype(xs, sl, ww, arena, dtype=torch.float16)
+        e = rel_err(S.moe_forward_sm70(xs, sl, ww, arena, backend=cuda), r16)
+        check(f"T={T} matches the fp16 reference", e < args.tol, f"rel {e:.3e}")
+
+    x1 = (torch.randn(2, M.DIM, generator=gen, device=dev) * 0.5).to(torch.float16).contiguous()
+    dup = torch.tensor([[3, 3, 1, 5, 3, 0], [3, 1, 2, 2, 7, 6]], dtype=torch.int32, device=dev)
+    wd = torch.full((2, TOPK), 1.0 / TOPK, device=dev)
+    e = rel_err(S.moe_forward_sm70(x1, dup, wd, arena, backend=cuda),
+                S.moe_forward_reference_dtype(x1, dup, wd, arena, dtype=torch.float16))
+    check("repeated slots, within and across tokens", e < args.tol, f"rel {e:.3e}")
+
+    held = dup.clone()
+    held[:, ::2] = -1
+    ref_held = S.moe_forward_reference_dtype(
+        x1, held.clamp_min(0), torch.where(held < 0, 0.0, wd), arena, dtype=torch.float16)
+    e = rel_err(S.moe_forward_sm70(x1, held, wd, arena, backend=cuda), ref_held)
+    check("negative slots contribute nothing", e < args.tol, f"rel {e:.3e}")
+
+    xs = (torch.randn(1, M.DIM, generator=gen, device=dev) * 0.5).to(torch.float16).contiguous()
+    sl, ww = routing(1, TOPK, arena.slots, gen, dev)
+    out = S.moe_forward_sm70(xs, sl, ww, arena, backend=cuda)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        out_g = S.moe_forward_sm70(xs, sl, ww, arena, backend=cuda)
+    g.replay()
+    torch.cuda.synchronize()
+    check("captures and replays in a CUDA graph", torch.equal(out, out_g))
+    check("decode-sized calls default to CUDA", S.moe_forward_sm70(xs, sl, ww, arena).equal(out))
+
+    bench = build_arena(args.bench_slots, dev, gen)
+    print(f"\n  {'T':>3} {'experts':>8} {'ms':>9} {'GB/s':>7}   (arena of {args.bench_slots} slots)")
+    for T in (1, 2, 4, 6):
+        xs = (torch.randn(T, M.DIM, generator=gen, device=dev) * 0.5).to(torch.float16).contiguous()
+        sl, ww = routing(T, TOPK, args.bench_slots, gen, dev)
+        n_distinct = int(torch.unique(sl).numel())
+        ms = timed(lambda: S.moe_forward_sm70(xs, sl, ww, bench, backend=cuda), args.reps) * 1e3
+        gbs = n_distinct * bench.bytes_per_slot / (ms / 1e3) / 1e9
+        print(f"  {T:>3} {n_distinct:>8} {ms:>9.3f} {gbs:>7.1f}")
+    del bench
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--slots", type=int, default=8)
     ap.add_argument("--reps", type=int, default=5)
+    ap.add_argument("--bench-slots", type=int, default=36, help="arena size for the CUDA decode timing")
     ap.add_argument("--tol", type=float, default=2e-2, help="relative tolerance vs the fp16 reference")
     args = ap.parse_args()
 
@@ -143,7 +192,7 @@ def main() -> int:
     slots, w = routing(6, TOPK, args.slots, gen, dev)
     ref = S.moe_forward_reference_dtype(x, slots, w, arena, dtype=torch.float16)
     try:
-        got = S.moe_forward_sm70(x, slots, w, arena)
+        got = S.moe_forward_sm70(x, slots, w, arena, backend=S.MoeBackend.TRITON)
         ok = True
         err = rel_err(got, ref)
     except Exception as e:  # noqa: BLE001 - the point of the test is to see the failure
@@ -163,7 +212,7 @@ def main() -> int:
     # ---------------------------------------------------------------- 1b. both inner loops
     print("\n[1b] both inner loops, and the guard that picks between them\n")
     if ok:
-        got_g = S.moe_forward_sm70(x, slots, w, arena, fold_scale=False)
+        got_g = S.moe_forward_sm70(x, slots, w, arena, fold_scale=False, backend=S.MoeBackend.TRITON)
         e = rel_err(got_g, ref)
         check("the grouped path (scale on the accumulator) also matches", e < args.tol, f"rel {e:.3e}")
         check("this arena may fold (all scales <= 140)", S.arena_fold_ok(arena),
@@ -178,7 +227,7 @@ def main() -> int:
         bw = torch.full((1, TOPK), 1.0 / TOPK, device=dev)
         xb = (x[:1] * 0.01).contiguous()
         bref = S.moe_forward_reference_dtype(xb, bs, bw, big, dtype=torch.float16)
-        bgot = S.moe_forward_sm70(xb, bs, bw, big)
+        bgot = S.moe_forward_sm70(xb, bs, bw, big, backend=S.MoeBackend.TRITON)
         e = rel_err(bgot, bref)
         check("the guard's fallback is correct on an unfoldable arena", e < args.tol, f"rel {e:.3e}")
 
@@ -189,12 +238,15 @@ def main() -> int:
     w1_ = torch.full((1, TOPK), 1.0 / TOPK, device=dev)
     oracle = S.moe_forward_reference_dtype(x1, slots1, w1_, arena, oracle=torch.float64)
     if ok:
-        got1 = S.moe_forward_sm70(x1, slots1, w1_, arena)
+        got1 = S.moe_forward_sm70(x1, slots1, w1_, arena, backend=S.MoeBackend.TRITON)
         e = rel_err(got1, oracle)
         # fp16 weights and an fp16 down GEMM over K=2304: ~1e-3 is the arithmetic, not a bug. The
         # point of comparing against fp64 is to catch a systematic error, which would be orders
         # of magnitude larger.
         check("kept expert vs fp64 oracle", e < 1e-2, f"rel {e:.3e}")
+    got1c = S.moe_forward_sm70(x1, slots1, w1_, arena, backend=S.MoeBackend.CUDA)
+    e = rel_err(got1c, oracle)
+    check("CUDA decode kernels vs fp64 oracle", e < 1e-2, f"rel {e:.3e}")
     ref1 = S.moe_forward_reference_dtype(x1, slots1, w1_, arena, dtype=torch.float16)
     print(f"       (the fp16 reference for the same input sits {rel_err(ref1, oracle):.3e} from the oracle)")
 
@@ -214,12 +266,12 @@ def main() -> int:
                 for ns in (1, 2):
                     cfg = (bn, nw, ns)
                     try:
-                        y = S.moe_forward_sm70(xs, sl, ww, arena, block_m=BM, up_cfg=cfg, down_cfg=cfg)
+                        y = S.moe_forward_sm70(xs, sl, ww, arena, block_m=BM, up_cfg=cfg, down_cfg=cfg, backend=S.MoeBackend.TRITON)
                     except Exception as e:  # noqa: BLE001
                         print(f"  {BM:>3} {bn:>4} {nw:>6} {ns:>7} {'--':>9} {'--':>7}   {type(e).__name__}: {str(e)[:60]}")
                         continue
                     e = rel_err(y, r16)
-                    ms = timed(lambda: S.moe_forward_sm70(xs, sl, ww, arena, block_m=BM, up_cfg=cfg, down_cfg=cfg), args.reps) * 1e3
+                    ms = timed(lambda: S.moe_forward_sm70(xs, sl, ww, arena, block_m=BM, up_cfg=cfg, down_cfg=cfg, backend=S.MoeBackend.TRITON), args.reps) * 1e3
                     gbs = nbytes / (ms / 1e3) / 1e9
                     print(f"  {BM:>3} {bn:>4} {nw:>6} {ns:>7} {ms:>9.3f} {gbs:>7.1f} {e:>10.2e}  (T={T}, {n_distinct} experts)")
                     if e < args.tol and (best is None or gbs > best[0]):
@@ -231,6 +283,8 @@ def main() -> int:
         print(f"  that GB/s is what tools/tier_plan.py wants for --gpu-gbs")
     else:
         FAILS.append("no launch config both matched and ran")
+
+    cuda_decode_section(args, dev, gen, arena)
 
     print(f"\n  peak GPU memory during this test: {torch.cuda.max_memory_allocated() / 1e6:.0f} MB")
     print(f"  free VRAM now: {torch.cuda.mem_get_info()[0] / 1e6:.0f} MB")
