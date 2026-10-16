@@ -277,6 +277,32 @@ V100-PCIE-32GB, `tools/test_fp4_moe_sm70.py` section [4], against 5.5 GB/s for t
 the same card. Serving more than one pair per pass over an expert (`tw` > 1) is slower at every T:
 the inner loop is FMA-bound, so the next step for the GPU tier is half2 math, not wider passes.
 
+## Kernel status on the V100 host (2026-10-16)
+
+Every number is from the real card or the real host, synthetic weights at the checkpoint's shapes.
+
+| piece | file | result |
+|---|---|---|
+| routed experts, GPU tier | `fp4_moe_sm70_cuda.cu` | 290-420 GB/s at T=1..6 (Triton: 5.5) |
+| routed experts, RAM tier | `fp4_cpu.c` `fp4_gemv_q8` | 27 GB/s per expert call, 32 on large calls = the host's read ceiling (fp32 kernel: 13-16); arena interleaved over the 4 NUMA nodes |
+| dense fp8 projections | `fp8_linear_sm70_cuda.cu` | 485-680 GB/s of fp8 at T=1, every e4m3 code exact; ahead of fp16 cuBLAS up to T=4 |
+| decode attention | `decode_attn.py` `AttnBackend.BMM` | 51 us/layer at T=1, 90 at T=6 in a CUDA graph (Triton on Volta: 0.7-1.3 ms) |
+
+The host's DDR4 reads at ~32 GB/s (4 of 8 channels populated, NPS4), not the 54-74 STREAM prints
+for copy/triad, so the RAM tier is budgeted at 30 GB/s. Hot-set coverage across corpora
+(`results/keepsets/{code,prose}`: rank on one, measure on the other) is 0.72 / 0.81 / 0.89 of the
+routes at 35 / 47 / 59 % of the experts per layer; in-domain it is 0.78 / 0.87 / 0.93. Those three
+fractions are what ~105 GB of VRAM holds at FP4 (18.8 MB), cb3 (14.45 MB) and a ~2.6-bit format
+(11.6 MB). Per token the RAM tier then reads 1.26 / 0.66 / 0.31 GB cross-domain: 42 / 22 / 10 ms.
+
+Reference point: llama.cpp (`vcruz305/llama.cpp@runtime/deepseek41`, sm_70) on the Q2_K GGUF with
+21 of 40 expert layers on the GPUs decodes at 8.1 tok/s and prefills at 98.
+
+What is left is integration, and it needs the checkpoint on disk (510 GB; the Engram shards belong
+on NVMe): the bf16 -> fp16 sweep of `engine/model.py` and `engine/fastdecode.py` onto these kernels,
+the hot/cold split of each layer's routes between `moe_forward_sm70_cuda` (negative slots for cold
+experts) and `moe_forward_cpu` run concurrently, and TP or layer placement over the four cards.
+
 ## Honest status
 
 * The decode, the CPU tier, the capability/dtype layer and the planner are **validated**: 107
