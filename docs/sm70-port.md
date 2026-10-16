@@ -303,6 +303,31 @@ on NVMe): the bf16 -> fp16 sweep of `engine/model.py` and `engine/fastdecode.py`
 the hot/cold split of each layer's routes between `moe_forward_sm70_cuda` (negative slots for cold
 experts) and `moe_forward_cpu` run concurrently, and TP or layer placement over the four cards.
 
+## End to end on the V100 host (2026-10-16)
+
+`engine/sm70_engine.py` serves the full model on 4x V100-32GB + 256 GB DDR4: layers 10 per GPU,
+5,960 most-routed experts (39 %, 112 GB) in the GPU arenas and the other 9,400 (177 GB) in the
+NUMA-interleaved RAM tier (`engine/tiered.py`), decode in per-layer CUDA graphs
+(`engine/sm70_decode.py`). Start from packs: ~10 min (hot packs on the HDD, cold pack on NVMe).
+
+| prompt (chat, thinking on) | decode tok/s | cold routes | CPU ms/token | wait for GPU ms/token |
+|---|---:|---:|---:|---:|
+| 17 x 23, short answer | 3.9 | 43 % | 82 | 32 |
+| Python Fibonacci function | 8.8 | 34 % | 66 | 30 |
+| two sentences in Spanish | 6.3 | 60 % | 113 | 30 |
+
+Eager `Model.forward` decodes the same prompts at 2.0-2.5 tok/s; llama.cpp on the Q2_K GGUF at 8.1.
+Prefill is ~4-5 tok/s and unoptimised (cold experts run as CPU GEMMs). The graphs give exactly the
+ungraphed decoder's tokens and logits; against `Model.forward` the tokens agree and the logits
+differ by 8-14 % relative (the decoder's fp16 cuBLAS attention against the model's fp32 softmax
+attention), which has not changed a greedy token in the runs so far.
+
+Per token the step is CPU-bound: per layer it is A (attention + router) on the GPU, then the RAM
+tier and the GPU-resident experts side by side, then B2; the CPU part is ~0.8 ms per cold route at
+~25 GB/s. What moves it: fewer cold routes (a hot set ranked on the actual workload, 3-bit hot
+experts to fit more of them), DSpark verification (each cold expert read once for up to 6 tokens),
+and the host's four empty DIMM slots (twice the RAM tier's bandwidth).
+
 ## Honest status
 
 * The decode, the CPU tier, the capability/dtype layer and the planner are **validated**: 107
