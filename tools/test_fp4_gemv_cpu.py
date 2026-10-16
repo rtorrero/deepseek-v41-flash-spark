@@ -208,6 +208,39 @@ def _moe_ordering() -> None:
     check("duplicate route contributes twice", (single - twice).abs().max().item() < 1e-5 * max(1.0, twice.abs().max().item()))
 
 
+def test_moe_q8() -> None:
+    print("[7] the fused per-layer RAM-tier MoE matches one expert at a time")
+    cache = C.kernels()
+    if not cache.has_moe_q8():
+        check("fused MoE kernel present", False, "AVX2 build only")
+        return
+    n_slots = 3
+    arena = C.ExpertArenaCPU(n_slots)
+    g = torch.Generator().manual_seed(21)
+    for s_ in range(n_slots):
+        w1, s1 = rand_expert(g, C.INTER, C.DIM)
+        w3, s3 = rand_expert(g, C.INTER, C.DIM)
+        w2, s2 = rand_expert(g, C.DIM, C.INTER)
+        arena.load_slot(s_, w1, s1, w2, s2, w3, s3)
+    T = 3
+    x = torch.randn(T, C.DIM, generator=g, dtype=torch.float32) * 2e-3
+    # slot 0 serves tokens 0 and 2, slot 2 token 1, slot 1 tokens 0 and 1
+    import numpy as np
+    slots = np.array([0, 0, 2, 1, 1], dtype=np.int64)
+    toks = np.array([0, 2, 1, 0, 1], dtype=np.int64)
+    wts = np.array([0.5, 1.0, 0.25, 0.75, 1.5], dtype=np.float32)
+    out = torch.zeros(T, C.DIM, dtype=torch.float32)
+    cache.moe_q8(arena, slots, toks, wts, x, out, 10.0)
+    ref = torch.zeros(T, C.DIM, dtype=torch.float32)
+    int8_default, cache.int8 = cache.int8, True
+    for sl, t, w in zip(slots.tolist(), toks.tolist(), wts.tolist()):
+        ref[t] += C.expert_forward_slot(x[t:t + 1], sl, arena, swiglu_limit=10.0, weights=torch.tensor([w]),
+                                        out_dtype=torch.float32)[0]
+    cache.int8 = int8_default
+    e = ((out - ref).norm() / ref.norm()).item()
+    check("fused MoE vs per-expert int8 calls", e < 1e-5, f"rel {e:.2e}")
+
+
 def test_shape_contract() -> None:
     print("[4] the shapes are the checkpoint's, not this module's opinion")
     try:
@@ -276,6 +309,7 @@ def main() -> int:
     test_gemv()
     test_expert()
     test_moe_ordering()
+    test_moe_q8()
     test_threads()
     print(f"\n{time.perf_counter() - t0:.1f}s")
     if FAILS:

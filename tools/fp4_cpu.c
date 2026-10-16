@@ -297,6 +297,129 @@ void fp4_gemm_q8(const uint8_t *w, const uint8_t *s, const float *x, float *y, l
     free(xd);
 }
 
+/* One weight row against up to Q8_MB quantised activation rows (pointers into a row-major buffer).
+ * The inner loop of fp4_gemm_q8, shared with the fused MoE below. */
+static inline void row_q8(const uint8_t *wp, const uint8_t *sp, long NG, const int8_t *const *xq,
+                          const float *const *xd, int mb, float *out) {
+    const __m256i lut = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)FP4_I8));
+    const __m128i m15 = _mm_set1_epi8(0x0F);
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256 acc[Q8_MB];
+    for (int i = 0; i < Q8_MB; ++i) acc[i] = _mm256_setzero_ps();
+    for (long g = 0; g < NG; ++g) {
+        const __m128i b0 = _mm_loadu_si128((const __m128i *)(wp + g * 16));
+        const __m256i w0 = _mm256_shuffle_epi8(lut, _mm256_set_m128i(
+            _mm_and_si128(_mm_srli_epi16(b0, 4), m15), _mm_and_si128(b0, m15)));
+        const __m256i aw = _mm256_sign_epi8(w0, w0);
+        const float sc = ue8m0(sp[g]);
+        for (int i = 0; i < mb; ++i) {
+            const __m256i xv = _mm256_loadu_si256((const __m256i *)(xq[i] + g * FP4_GROUP));
+            const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(xv, w0)), ones);
+            acc[i] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(sc * xd[i][g]), acc[i]);
+        }
+    }
+    for (int i = 0; i < mb; ++i) out[i] = hsum256(acc[i]);
+}
+
+/* A whole layer's RAM-tier experts in one call and one OpenMP region.
+ *
+ * pairs: slot[i], token[i], weight[i] for n_pairs (token, expert) routes, equal slots adjacent (a
+ * token routed twice to one expert appears twice; h is linear in the weight). Arena tensors are
+ * ExpertArenaCPU's: w1/w3 [slots, I, D/2], s1/s3 [slots, I, D/32], w2 [slots, D, I/2],
+ * s2 [slots, D, I/32]. x [T, D] fp32 in, out [T, D] fp32 accumulated (+=). Per expert: gate/up
+ * rows over the threads, SwiGLU and the int8 rows of h, then the down rows -- three barriers and
+ * no thread start-up per matrix, which one ctypes call per matrix paid on every cold expert. */
+void fp4_moe_cpu_q8(const uint8_t *w1, const uint8_t *s1, const uint8_t *w3, const uint8_t *s3,
+                    const uint8_t *w2, const uint8_t *s2, const int64_t *slot, const int64_t *token,
+                    const float *weight, long n_pairs, const float *x, float *out, long T, long D,
+                    long I, float limit) {
+    const long NGD = D / FP4_GROUP, NGI = I / FP4_GROUP;
+    long max_m = 1;
+    for (long a = 0, b; a < n_pairs; a = b) {
+        for (b = a + 1; b < n_pairs && slot[b] == slot[a]; ++b) {}
+        if (b - a > max_m) max_m = b - a;
+    }
+    int8_t *xq = (int8_t *)malloc((size_t)(T * D));
+    float *xd = (float *)malloc(sizeof(float) * (size_t)(T * NGD));
+    float *gu = (float *)malloc(sizeof(float) * (size_t)(max_m * 2 * I));
+    float *hf = (float *)malloc(sizeof(float) * (size_t)(max_m * I));
+    int8_t *hq = (int8_t *)malloc((size_t)(max_m * I));
+    float *hd = (float *)malloc(sizeof(float) * (size_t)(max_m * NGI));
+    char *used = (char *)calloc((size_t)T, 1);
+    for (long i = 0; i < n_pairs; ++i) used[token[i]] = 1;
+    for (long t = 0; t < T; ++t)
+        if (used[t]) fp4_quant_x(x + t * D, D, xq + t * D, xd + t * NGD);
+#ifdef _OPENMP
+#pragma omp parallel
+#endif
+    {
+        for (long a = 0, b; a < n_pairs; a = b) {
+            for (b = a + 1; b < n_pairs && slot[b] == slot[a]; ++b) {}
+            const long e = slot[a], m = b - a;
+            const uint8_t *e_w1 = w1 + e * I * (D / 2), *e_s1 = s1 + e * I * NGD;
+            const uint8_t *e_w3 = w3 + e * I * (D / 2), *e_s3 = s3 + e * I * NGD;
+            const uint8_t *e_w2 = w2 + e * D * (I / 2), *e_s2 = s2 + e * D * NGI;
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (long r = 0; r < 2 * I; ++r) {
+                const int up = r >= I;
+                const long n = up ? r - I : r;
+                const uint8_t *wp = (up ? e_w3 : e_w1) + n * (D / 2);
+                const uint8_t *sp = (up ? e_s3 : e_s1) + n * NGD;
+                for (long m0 = 0; m0 < m; m0 += Q8_MB) {
+                    const int mb = (int)(m - m0 < Q8_MB ? m - m0 : Q8_MB);
+                    const int8_t *xr[Q8_MB];
+                    const float *dr[Q8_MB];
+                    float res[Q8_MB];
+                    for (int i = 0; i < mb; ++i) {
+                        xr[i] = xq + token[a + m0 + i] * D;
+                        dr[i] = xd + token[a + m0 + i] * NGD;
+                    }
+                    row_q8(wp, sp, NGD, xr, dr, mb, res);
+                    for (int i = 0; i < mb; ++i) gu[(m0 + i) * 2 * I + r] = res[i];
+                }
+            }
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (long i = 0; i < m; ++i) {
+                const float *g = gu + i * 2 * I, *u = g + I;
+                float *h = hf + i * I;
+                for (long k = 0; k < I; ++k) {
+                    float gg = g[k], uu = u[k];
+                    if (limit > 0.0f) {
+                        if (gg > limit) gg = limit;
+                        if (uu > limit) uu = limit;
+                        if (uu < -limit) uu = -limit;
+                    }
+                    h[k] = gg / (1.0f + expf(-gg)) * uu * weight[a + i];
+                }
+                fp4_quant_x(h, I, hq + i * I, hd + i * NGI);
+            }
+#ifdef _OPENMP
+#pragma omp for schedule(static)
+#endif
+            for (long n = 0; n < D; ++n) {
+                const uint8_t *wp = e_w2 + n * (I / 2), *sp = e_s2 + n * NGI;
+                for (long m0 = 0; m0 < m; m0 += Q8_MB) {
+                    const int mb = (int)(m - m0 < Q8_MB ? m - m0 : Q8_MB);
+                    const int8_t *xr[Q8_MB];
+                    const float *dr[Q8_MB];
+                    float res[Q8_MB];
+                    for (int i = 0; i < mb; ++i) {
+                        xr[i] = hq + (m0 + i) * I;
+                        dr[i] = hd + (m0 + i) * NGI;
+                    }
+                    row_q8(wp, sp, NGI, xr, dr, mb, res);
+                    for (int i = 0; i < mb; ++i) out[token[a + m0 + i] * D + n] += res[i];
+                }
+            }
+        }
+    }
+    free(xq); free(xd); free(gu); free(hf); free(hq); free(hd); free(used);
+}
+
 void fp4_gemv(const uint8_t *w, const uint8_t *s, const float *x, float *y, long N, long K) {
     const __m256 mag8 = _mm256_setr_ps(0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f);
     const __m256i m7 = _mm256_set1_epi32(7);

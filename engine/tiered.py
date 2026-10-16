@@ -282,6 +282,18 @@ class TieredExperts:
                 self.stats["cold_loads"] += 1
             tok = by_slot.setdefault(slot, {})
             tok[t] = tok.get(t, 0.0) + float(w_np[t, kk])  # duplicate routes fold: h is linear in w
+        if self.kernels.has_moe_q8() and self.kernels.int8:
+            n = sum(len(tok) for tok in by_slot.values())
+            slots = np.empty(n, dtype=np.int64)
+            toks = np.empty(n, dtype=np.int64)
+            wts = np.empty(n, dtype=np.float32)
+            i = 0
+            for slot, tok in by_slot.items():
+                for t, wv in tok.items():
+                    slots[i], toks[i], wts[i] = slot, t, wv
+                    i += 1
+            self.kernels.moe_q8(self.cpu_arena, slots, toks, wts, y_h, out, limit)
+            return out
         for slot, tok in by_slot.items():
             rows = list(tok)
             x = y_h[rows]

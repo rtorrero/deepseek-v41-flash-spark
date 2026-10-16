@@ -95,6 +95,10 @@ class CpuKernels:
             lib.fp4_gemm_q8.argtypes = lib.fp4_gemv_ref.argtypes + [ctypes.c_long]
             lib.fp4_gemm_q8_ref.restype = None
             lib.fp4_gemm_q8_ref.argtypes = lib.fp4_gemm_q8.argtypes
+            if hasattr(lib, "fp4_moe_cpu_q8"):  # AVX2 builds only
+                lib.fp4_moe_cpu_q8.restype = None
+                lib.fp4_moe_cpu_q8.argtypes = ([ctypes.c_void_p] * 9 + [ctypes.c_long] + [ctypes.c_void_p] * 2
+                                               + [ctypes.c_long] * 3 + [ctypes.c_float])
             lib.fp4_cpu_interleave.restype = ctypes.c_int
             lib.fp4_cpu_interleave.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_ulong]
             lib.fp4_swiglu.restype = None
@@ -145,6 +149,19 @@ class CpuKernels:
         m, k = x.shape
         fn = self.lib.fp4_gemm_q8_ref if ref else self.lib.fp4_gemm_q8
         fn(w.data_ptr(), s.data_ptr(), x.data_ptr(), out.data_ptr(), out.shape[1], k, m)
+
+    def has_moe_q8(self) -> bool:
+        return self.lib is not None and hasattr(self.lib, "fp4_moe_cpu_q8")
+
+    def moe_q8(self, arena, slots, tokens, weights, x: torch.Tensor, out: torch.Tensor, limit: float) -> None:
+        """A layer's RAM-tier routes in one call: out[t] += expert(slot)(x[t]) * w for every
+        (slot, token, w), equal slots adjacent. slots/tokens int64 and weights float32 numpy arrays,
+        x and out fp32 [T, DIM] contiguous."""
+        n = len(slots)
+        self.lib.fp4_moe_cpu_q8(arena.w1.data_ptr(), arena.s1.data_ptr(), arena.w3.data_ptr(),
+                                arena.s3.data_ptr(), arena.w2.data_ptr(), arena.s2.data_ptr(),
+                                slots.ctypes.data, tokens.ctypes.data, weights.ctypes.data, n,
+                                x.data_ptr(), out.data_ptr(), x.shape[0], DIM, INTER, float(limit))
 
     def interleave(self, t: torch.Tensor) -> bool:
         """Spread `t`'s pages over every NUMA node. Must run before the first write; True on success."""
