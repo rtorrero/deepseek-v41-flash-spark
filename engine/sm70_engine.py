@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "tools"))
 
 import v41_ref as R  # noqa: E402
 from engine import experts as EX  # noqa: E402
+from engine import moe_fallback as K  # noqa: E402
 from engine.engram import EngramTable  # noqa: E402
 from engine.engram import make_hash_state  # noqa: E402
 from engine.model import Caches  # noqa: E402
@@ -57,8 +58,12 @@ class SM70Engine:
         prefill_chunk: int = 512,
         hot_pack_dir: str | None = None,
         cold_pack: str | None = None,
+        spec: bool = False,
     ):
+        """spec: load the DSpark drafter (its 3 x 128 experts on the last GPU, ~8 GB that the hot
+        tier there gives up) so generate(decode="spec") can draft and verify blocks of 6."""
         self.model_dir = model_dir
+        self.spec = spec
         self.prefill_chunk = prefill_chunk
         index = json.load(open(os.path.join(model_dir, "model.safetensors.index.json")))
         self.args = a = R.Args.from_json(os.path.join(model_dir, "inference", "config.json"))
@@ -71,10 +76,25 @@ class SM70Engine:
 
         t0 = time.time()
         self.W = Weights(
-            model_dir, index, a, devices[0], log=log, load_mtp=False, layer_devices=self.layer_dev
+            model_dir, index, a, devices[0], log=log, load_mtp=spec, layer_devices=self.layer_dev
         )
         self.caches = Caches(a, max_seq, devices[0], layer_devices=self.layer_dev)
         log(f"dense weights in {time.time() - t0:.0f}s")
+        store = EX.ExpertStore(model_dir, index, _ReadOnlyArena(), n, transient_slots=8)
+        self.dspark_arena = None
+        if spec:
+            t0 = time.time()
+            last = self.layer_dev[-1]
+            self.dspark_arena = K.ExpertArena(3 * 128, last)
+            with torch.cuda.device(last):
+                for k in range(3):
+                    for e in range(128):
+                        v = store.read_expert(n + k, e, prefix=f"mtp.{k}.ffn.experts.{e}.")
+                        self.dspark_arena.load_slot(
+                            k * 128 + e, v[0].view(*EX.W13_SHAPE), v[1].view(*EX.S13_SHAPE),
+                            v[2].view(*EX.W2_SHAPE), v[3].view(*EX.S2_SHAPE), v[4].view(*EX.W13_SHAPE),
+                            v[5].view(*EX.S13_SHAPE))
+            log(f"DSpark drafter resident on {last} in {time.time() - t0:.0f}s")
 
         if hot_per_layer is None:
             per_layer = []
@@ -88,7 +108,6 @@ class SM70Engine:
             per_layer = [hot_per_layer] * n
         log(f"hot experts per layer: {sorted(set(per_layer))} ({sum(per_layer)} of {n * 384})")
         hot = rank_hot(TRACE, n, per_layer)
-        store = EX.ExpertStore(model_dir, index, _ReadOnlyArena(), n, transient_slots=8)
         self.tier = TieredExperts(
             store,
             self.layer_dev,
@@ -107,15 +126,20 @@ class SM70Engine:
         }
         self.model.engram_rows = lambda L, h: self.tables[L].rows(h)
         self.decoder = SM70Decoder(self.model, self.tier)
+        self.spec_decoder = (SM70Decoder(self.model, self.tier, T=a.dspark_block_size + 1,
+                                         dspark_arena=self.dspark_arena) if spec else None)
         log("ready")
 
-    def _engram_rows(self, tok: int, S_: int) -> dict:
-        hashes = self.model.hash_state(torch.tensor([[tok]], device=self.layer_dev[0]), S_)[0]
+    def _engram_rows(self, ids, S_: int) -> dict:
+        if isinstance(ids, int):
+            ids = torch.tensor([ids], device=self.layer_dev[0])
+        hashes = self.model.hash_state(ids[None], S_)[0]
         return {L: self.tables[L].rows(hashes[:, i, :]) for i, L in enumerate(self.args.engram_layer_ids)}
 
     def generate(self, ids: list[int], max_tokens: int, temperature: float = 0.0, stop_ids=(1,),
                  decode: str = "graphs", trace_logits: int = 0):
-        """decode: "graphs" (SM70Decoder), "steps" (SM70Decoder without graphs) or "model" (Model.forward).
+        """decode: "graphs" (SM70Decoder), "steps" (SM70Decoder without graphs), "model"
+        (Model.forward) or "spec" (DSpark draft + verify in graphs; greedy only).
         trace_logits > 0 also returns the first N decode logits rows, for comparing the modes."""
         c, m = self.caches, self.model
         c.len = 0
@@ -125,18 +149,35 @@ class SM70Engine:
         m.begin_prompt()
         for k in self.tier.stats:
             self.tier.stats[k] = 0
-        for k in self.decoder.stats:
-            self.decoder.stats[k] = 0
+        for dec in (self.decoder, self.spec_decoder):
+            if dec is not None:
+                for k in dec.stats:
+                    dec.stats[k] = 0
         self.decoder.use_graphs = decode == "graphs"
+        assert decode != "spec" or (self.spec and temperature <= 0), "spec needs --spec and greedy decoding"
         prompt = torch.tensor(ids, device=self.layer_dev[0])
         t0 = time.time()
         logits = None
         for s in range(0, len(ids), self.prefill_chunk):
             chunk = prompt[s : s + self.prefill_chunk]
             last = s + chunk.numel() >= len(ids)
-            logits, _ = m.forward(chunk, s, prefill=True, need_logits=last)
+            logits, mh = m.forward(chunk, s, prefill=True, need_logits=last)
+            if self.spec:
+                m.dspark_seed(mh, s)
         torch.cuda.synchronize()
         t_prefill = time.time() - t0
+        if decode == "spec":
+            out, acc, t_decode = self._spec_loop(ids, logits, max_tokens, stop_ids)
+            dec = self.spec_decoder
+            return out, {
+                "prompt_tokens": len(ids), "prefill_s": t_prefill,
+                "prefill_tps": len(ids) / max(t_prefill, 1e-9), "decode_tokens": len(out),
+                "decode_s": t_decode, "decode_tps": len(out) / max(t_decode, 1e-9),
+                "spec_steps": len(acc), "mean_accepted": sum(acc) / max(len(acc), 1),
+                "tokens_per_step": len(out) / max(len(acc), 1),
+                **{f"tier_{k}": v for k, v in self.tier.stats.items()},
+                **{f"dec_{k}": v for k, v in dec.stats.items()},
+            }, []
         out, traced = [], []
         t0 = time.time()
         for _ in range(max_tokens):
@@ -156,7 +197,7 @@ class SM70Engine:
                 )
             else:
                 S_ = c.len
-                logits = self.decoder.step(nxt, S_, self._engram_rows(nxt, S_))[None]
+                logits = self.decoder.step(nxt, S_, self._engram_rows(nxt, S_))
         torch.cuda.synchronize()
         t_decode = time.time() - t0
         return out, {
@@ -169,6 +210,41 @@ class SM70Engine:
             **{f"tier_{k}": v for k, v in self.tier.stats.items()},
             **{f"dec_{k}": v for k, v in self.decoder.stats.items()},
         }, traced
+
+
+    def _spec_loop(self, ids, logits, max_tokens, stop_ids):
+        """Greedy DSpark: draft T-1 tokens after `tok`, verify [tok, drafts] in one block, keep the
+        longest agreeing prefix plus the verifier's own next token, roll the caches back to it.
+        Lossless: every emitted token is the verifier's argmax given the tokens before it."""
+        dec, c = self.spec_decoder, self.caches
+        d0 = self.layer_dev[0]
+        tv = dec.T
+        tok = int(logits[-1].argmax())
+        out, acc = [tok], []
+        pos = len(ids)  # position of `tok`, not yet forwarded
+        block = torch.zeros(tv, dtype=torch.long, device=d0)
+        t0 = time.time()
+        while len(out) < max_tokens and tok not in stop_ids:
+            drafts, _ = dec.draft(tok, pos - 1)
+            block[0] = tok
+            block[1:].copy_(drafts)
+            lg = dec.step(block, pos, self._engram_rows(block, pos))
+            am = lg.argmax(-1)  # [tv] on the last GPU
+            n_acc = am[: tv - 1].eq(drafts).to(torch.int32).cumprod(0).sum()
+            v = torch.cat([n_acc.view(1).long(), am]).tolist()
+            a, cand = v[0], v[1:]
+            emitted = cand[: a + 1]  # the accepted drafts, then the verifier's token after them
+            for j, t in enumerate(emitted):  # a stop token ends the block
+                if t in stop_ids:
+                    emitted = emitted[: j + 1]
+                    break
+            c.rollback(pos + a + 1)
+            acc.append(a)
+            pos += a + 1
+            out += emitted
+            tok = emitted[-1]
+        torch.cuda.synchronize()
+        return out[:max_tokens], acc, time.time() - t0
 
 
 def main() -> int:
@@ -186,9 +262,9 @@ def main() -> int:
         "--lazy-cold", action="store_true", help="load cold experts on first use (fast start)"
     )
     ap.add_argument("--repeat", type=int, default=1)
-    ap.add_argument("--decode", default="graphs", choices=("graphs", "steps", "model"))
-    ap.add_argument("--compare", action="store_true",
-                    help="run each prompt with every decode mode and compare tokens and logits")
+    ap.add_argument("--decode", default="graphs", choices=("graphs", "steps", "model", "spec"))
+    ap.add_argument("--spec", action="store_true", help="load the DSpark drafter (needed for --decode spec)")
+    ap.add_argument("--compare", help="comma-separated decode modes to run on each prompt, compared against the first")
     ap.add_argument(
         "--prompts-file", help="one prompt per line (\\n for newlines), run after --prompt"
     )
@@ -206,6 +282,7 @@ def main() -> int:
         lazy_cold=args.lazy_cold,
         hot_pack_dir=args.hot_pack_dir,
         cold_pack=args.cold_pack,
+        spec=args.spec or args.decode == "spec" or "spec" in (args.compare or ""),
     )
     tok = eng.tokenizer
     prompts = [args.prompt]
@@ -221,7 +298,7 @@ def main() -> int:
             ids = tok.encode(text, add_special_tokens=False)
         else:
             ids = tok.encode(prompt, add_special_tokens=True)
-        modes = ("model", "steps", "graphs") if args.compare else (args.decode,)
+        modes = tuple(args.compare.split(",")) if args.compare else (args.decode,)
         runs = {}
         for mode in modes:
             for r in range(args.repeat):
@@ -231,12 +308,12 @@ def main() -> int:
                 print(repr(tok.decode(out)), flush=True)
                 runs[mode] = (out, traced)
         if args.compare:
-            ref_out, ref_lg = runs["model"]
+            ref_out, ref_lg = runs[modes[0]]
             for mode in modes[1:]:
                 o, lg = runs[mode]
                 same = next((i for i, (x, y) in enumerate(zip(o, ref_out)) if x != y), min(len(o), len(ref_out)))
                 rels = [float((x - y).norm() / y.norm()) for x, y in zip(lg, ref_lg)]
-                log(f"compare {mode} vs model: first {same} tokens identical of {len(ref_out)}; "
+                log(f"compare {mode} vs {modes[0]}: first {same} tokens identical of {len(ref_out)}; "
                     f"logit rel diff per step {[round(v, 4) for v in rels]}")
     return 0
 

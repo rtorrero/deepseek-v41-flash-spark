@@ -135,7 +135,7 @@ class Weights:
         # DSpark blocks
         self.mtp = []
         for k in range(3 if load_mtp else 0):
-            self.mtp.append(MTPWeights(get, k, args, device))
+            self.mtp.append(MTPWeights(get, k, args, last_dev))  # next to layers 37-39 it reads
         self.dspark_experts = None  # filled by the engine (arena of 3 x 128 experts)
         log(f"weights: all non-expert weights on GPU in {time.time() - t0:.0f}s")
 
@@ -205,7 +205,7 @@ class Caches:
         self.layer_dev = list(layer_devices) if layer_devices else [device] * args.n_layers
         d = args.head_dim
         self.win = [torch.zeros(RING, d, dtype=R.CDT, device=self.layer_dev[L]) for L in range(args.n_layers)]
-        self.mtp_win = [torch.zeros(RING, d, dtype=R.CDT, device=device) for _ in range(3)]
+        self.mtp_win = [torch.zeros(RING, d, dtype=R.CDT, device=self.layer_dev[-1]) for _ in range(3)]
         self.ckv = {}
         self.ik = {}
         self.pending = {}  # ratio-2 sources: (kv fp32 [512], score fp32 [512]) of an unpaired position, or None
@@ -795,7 +795,7 @@ class Model:
         """Write the drafter's window KV for main positions S..S+M-1 from their main hiddens [M, 15360]."""
         a = self.args
         m0 = self.W.mtp[0]
-        main_x = R.rmsnorm(R.qlinear(main_hidden.to(R.CDT), m0.main_proj), m0.main_norm, a.norm_eps)
+        main_x = R.rmsnorm(R.qlinear(R.unit_rms(main_hidden), m0.main_proj), m0.main_norm, a.norm_eps)
         M = main_x.size(0)
         pos = torch.arange(S, S + M, device=self.dev)
         rd = a.rope_head_dim

@@ -15,6 +15,7 @@ own MoE kernel.
 from __future__ import annotations
 
 import os
+import shutil
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -52,6 +53,18 @@ def save_pack(path: str, arena, keys: list) -> None:
     import json
 
     tmp = path + ".tmp"
+    # a stale pack is replaced, not kept alongside: two 180 GB packs do not fit next to each other
+    for stale in (path, path + ".json", tmp):
+        if os.path.exists(stale):
+            os.remove(stale)
+    need = sum(getattr(arena, name).numel() for name in ARENA_FIELDS)
+    free = shutil.disk_usage(os.path.dirname(os.path.abspath(path))).free
+    if free < need + (10 << 30):
+        print(
+            f"pack {path} not written: {need / 1e9:.0f} GB needed, {free / 1e9:.0f} GB free",
+            flush=True,
+        )
+        return
     with open(tmp, "wb") as f:
         for name in ARENA_FIELDS:
             t = getattr(arena, name).view(-1)

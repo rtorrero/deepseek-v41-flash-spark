@@ -1,9 +1,9 @@
-"""sm70_decode.py -- single-token decode in CUDA graphs over several GPUs, with the GPU/RAM expert
-tier of engine/tiered.py.
+"""sm70_decode.py -- decode in CUDA graphs over several GPUs, with the GPU/RAM expert tier of
+engine/tiered.py: one token per step (T = 1), or a DSpark verify block (T = 6) plus the drafter.
 
 The math is engine/fastdecode.py's (itself engine/model.py's with static buffers); what differs:
-  * T = 1 (plain decode, no DSpark), so the ratio-2 compressor pairs the new token with the pending
-    one on odd positions and parks it as the pending one on even positions;
+  * any T: the ratio-2 compressor pairs the block (behind the pending token on odd start
+    positions) and an unpaired last token becomes the next pending one;
   * every layer's state lives on its layer's device, and the step crosses devices between graphs;
   * per layer there are three graphs: A = attention + HC + router, B1 = the GPU-resident routed
     experts + the shared expert, B2 = add the RAM tier's output + the HC residual. Between A and
@@ -29,9 +29,6 @@ from engine import model as M  # noqa: E402
 from engine.fastdecode import _fp32_lin  # noqa: E402
 from engine.hc_sinkhorn import hc_split_sinkhorn  # noqa: E402
 
-T = 1
-
-
 def _select_candidates(logits, compress_lens, topk_blocks, block_size):
     """`Model._select_candidates` without `repeat_interleave`, whose output size is computed on
     the host and so cannot be captured: the block mask is widened with an expand instead."""
@@ -48,11 +45,17 @@ def _select_candidates(logits, compress_lens, topk_blocks, block_size):
 
 
 class SM70Decoder:
-    def __init__(self, model: M.Model, tier, use_graphs: bool = True):
+    def __init__(self, model: M.Model, tier, use_graphs: bool = True, T: int = 1, dspark_arena=None):
+        """T = 1: plain decode. T > 1 with `dspark_arena` (the drafter's 3 x 128 experts on the last
+        GPU): DSpark, i.e. `draft` proposes T - 1 tokens and `step` verifies a block of T."""
         self.m, self.tier = model, tier
         self.a = a = model.args
         self.W, self.c = model.W, model.c
         self.use_graphs = use_graphs
+        self.T = T
+        self.spec = dspark_arena is not None
+        self.dspark_arena = dspark_arena
+        T = self.T
         self.layer_dev = [str(torch.device(d)) for d in model.layer_dev]
         self.devs = list(dict.fromkeys(self.layer_dev))
         k = a.n_activated_experts
@@ -94,6 +97,21 @@ class SM70Decoder:
                 self.sc_buf[L] = torch.zeros(T, a.head_dim, dtype=torch.float32, device=d)
         last = self.layer_dev[-1]
         self.logits = torch.zeros(T, a.vocab_size, dtype=torch.float32, device=last)
+        self.ar = {d: torch.arange(T, device=d) for d in self.devs}
+        if self.spec:
+            td = T - 1
+            assert all(self.layer_dev[L] == last for L in a.dspark_target_layer_ids)
+            self.main_hidden = torch.zeros(T, a.dim * len(a.dspark_target_layer_ids), dtype=torch.float32, device=last)
+            self.d_tok = torch.zeros(1, dtype=torch.long, device=last)
+            self.d_last = torch.zeros(1, dtype=torch.long, device=last)
+            self.d_temp = torch.zeros(1, dtype=torch.float32, device=last)
+            self.d_noise = torch.zeros(td, a.vocab_size, dtype=torch.float32, device=last)
+            self.d_out = torch.zeros(td, dtype=torch.long, device=last)
+            self.d_probs = torch.zeros(td, a.vocab_size, dtype=torch.float32, device=last)
+            # the drafter's input rows: the last token's embedding, then the noise token's
+            self.d_emb = self.W.embed[torch.full((td,), a.dspark_noise_token_id, device=self.layer_dev[0])].to(last)
+            self.d_win_off = torch.arange(a.window_size - 1, -1, -1, device=last)
+            self.g_draft = None
         # host side of the RAM tier: pinned copies of the router's output and of the tier's result
         self.h_idx = torch.zeros(T, k, dtype=torch.long, pin_memory=True)
         self.h_w = torch.zeros(T, k, dtype=torch.float32, pin_memory=True)
@@ -137,6 +155,7 @@ class SM70Decoder:
     # ------------------------------------------------------------------ attention
     def _attention(self, x, w, L, st, sh):
         a = self.a
+        T = self.T
         d = self.layer_dev[L]
         pos = st["pos"]
         fq = self._freqs(d, w.ratio)[pos]
@@ -160,6 +179,7 @@ class SM70Decoder:
     def _compressed(self, x, qr, w, L, st, sh):
         """sh: {'parity', 'src'} for the graph being built; the source caches are resolved per device."""
         a = self.a
+        T = self.T
         r = w.ratio
         c = self.c
         d = self.layer_dev[L]
@@ -212,6 +232,7 @@ class SM70Decoder:
 
     def _indexer(self, x, qr, L, st, compress_lens, ik):
         a = self.a
+        T = self.T
         iw = self.W.indexers[L]
         d = self.layer_dev[L]
         q = self._rope(
@@ -243,6 +264,9 @@ class SM70Decoder:
         h = st["h"]
         if L in self.W.engram:
             h = R.engram_forward(h, self.eg_rows[L], self.W.engram[L], a)
+        if self.spec and L in a.dspark_target_layer_ids:
+            i = list(a.dspark_target_layer_ids).index(L)
+            self.main_hidden[:, i * a.dim : (i + 1) * a.dim] = h.float().mean(dim=1)
         residual = h
         attn_pre, attn_post, attn_comb = self._hc_mixes(
             h, w.hc_attn_fn, w.hc_attn_scale, w.hc_attn_base
@@ -286,9 +310,18 @@ class SM70Decoder:
         st["pre_mix"].copy_(st["ffn_pre"])
 
     def _final(self):
-        st = self.st[self.layer_dev[-1]]
-        x = R.rmsnorm(R.hc_pre(st["h"], st["pre_mix"]), self.W.norm, self.a.norm_eps)
+        a = self.a
+        last = self.layer_dev[-1]
+        st = self.st[last]
+        x = R.rmsnorm(R.hc_pre(st["h"], st["pre_mix"]), self.W.norm, a.norm_eps)
         self.logits.copy_(R.head_logits(x, self.W.head))
+        if self.spec:  # the drafter's window KV for every block position (accepted or not, as fastdecode)
+            m0 = self.W.mtp[0]
+            main_x = R.rmsnorm(R.dense(R.unit_rms(self.main_hidden), m0.main_proj), m0.main_norm, a.norm_eps)
+            fq = self.m._freqs[last][1][st["pos"]]
+            for k, w in enumerate(self.W.mtp):
+                kv = self._rope(R.rmsnorm(R.dense(main_x, w.wkv), w.kv_norm, a.norm_eps), fq)
+                self.c.mtp_win[k][st["pos"] % M.RING] = kv
 
     # ------------------------------------------------------------------ device crossings (host)
     def _cross(self, src: str, dst: str):
@@ -299,9 +332,12 @@ class SM70Decoder:
     def _sync_mirrors(self, L: int, S_: int):
         r = self.a.compress_ratios[L]
         if r == 1:
-            self.c.sync_rows(L, S_, 1)
-        elif S_ % 2 == 1:
-            self.c.sync_rows(L, (S_ - 1) // r, 1)
+            self.c.sync_rows(L, S_, self.T)
+            return
+        par = S_ % r
+        groups = (par + self.T) // r
+        if groups:
+            self.c.sync_rows(L, (S_ - par) // r, groups)
 
     def _cpu_part(self, L, st):
         """Router output to the host, RAM-tier experts, result back. Runs while B1 is on the GPU."""
@@ -394,13 +430,13 @@ class SM70Decoder:
         self.graphs[parity] = (per_layer, gF)
         torch.cuda.synchronize()
 
-    def _init_step(self, tok: int, S_: int, engram_rows) -> None:
+    def _init_step(self, ids: torch.Tensor, S_: int, engram_rows) -> None:
         a = self.a
         d0 = self.layer_dev[0]
         st0 = self.st[d0]
         torch.cuda.set_device(d0)
-        st0["pos"].fill_(S_)
-        emb = self.W.embed[torch.tensor([tok], device=d0)].to(R.RDT)
+        torch.add(self.ar[d0], S_, out=st0["pos"])
+        emb = self.W.embed[ids].to(R.RDT)
         st0["h"].copy_(emb.unsqueeze(1).expand(-1, a.hc_mult, -1))
         st0["pre_mix"].zero_()
         st0["pre_mix"][:, 0] = 1.0
@@ -409,16 +445,23 @@ class SM70Decoder:
         self.prepare_pending_buffers()
 
     @torch.inference_mode()
-    def step(self, tok: int, S_: int, engram_rows) -> torch.Tensor:
-        """Decode one token at position S_; returns the logits row (a view of a static buffer)."""
+    def step(self, ids, S_: int, engram_rows) -> torch.Tensor:
+        """Run T tokens (an int when T = 1, else T ids) at positions S_.. S_+T-1; returns the
+        logits [T, V] (a static buffer)."""
         a = self.a
+        T = self.T
         assert self.c.len == S_, (self.c.len, S_)
         t0 = time.perf_counter()
         parity = S_ % 2
-        self._init_step(tok, S_, engram_rows)
+        d0 = self.layer_dev[0]
+        if isinstance(ids, int):
+            ids = torch.tensor([ids], device=d0)
+        ids = ids.to(d0)
+        assert ids.numel() == T, (ids.numel(), T)
+        self._init_step(ids, S_, engram_rows)
         if self.use_graphs and parity not in self.graphs:
             self.capture(parity, S_)  # its warm-up runs move the state: start the step again
-            self._init_step(tok, S_, engram_rows)
+            self._init_step(ids, S_, engram_rows)
         graphs = self.graphs.get(parity) if self.use_graphs else None
         sh = {"parity": parity, "src": None}
         d0 = self.layer_dev[0]
@@ -450,13 +493,108 @@ class SM70Decoder:
         for L in self.kvl_buf:
             self.c._chunk_inputs[L] = (S_, self.kvl_buf[L], self.sc_buf[L], self.c.pending.get(L))
             self.c.pending[L] = (
-                None
-                if parity == 1
-                else (self.kvl_buf[L][T - 1].clone(), self.sc_buf[L][T - 1].clone())
+                (self.kvl_buf[L][T - 1].clone(), self.sc_buf[L][T - 1].clone())
+                if (parity + T) % 2
+                else None
             )
         self.c.len = S_ + T
-        out = self.logits[0]
+        out = self.logits
         torch.cuda.synchronize()
         self.stats["steps"] += 1
         self.stats["step_s"] += time.perf_counter() - t0
         return out
+
+    # ------------------------------------------------------------------ DSpark draft
+    def _draft_attention(self, x, w, k, pos):
+        a = self.a
+        td = x.size(0)
+        last = self.layer_dev[-1]
+        fq = self.m._freqs[last][1][pos]
+        qr = R.rmsnorm(R.dense(x, w.wq_a), w.q_norm, a.norm_eps)
+        q = self._rope(R.dense(qr, w.wq_b).view(td, a.n_heads, a.head_dim), fq)
+        kv = self._rope(R.rmsnorm(R.dense(x, w.wkv), w.kv_norm, a.norm_eps), fq)
+        ring = self.c.mtp_win[k]
+        wpos = self.d_last[0] - self.d_win_off  # [128], the main stream's window
+        kv1 = ring[wpos.clamp_min(0) % M.RING][None].expand(td, -1, -1)
+        kv2 = kv[None].expand(td, -1, -1)
+        mask = torch.cat([(wpos >= 0)[None].expand(td, -1),
+                          torch.ones(td, td, dtype=torch.bool, device=last)], dim=1)
+        o = decode_attention(q, kv1, kv2, mask, w.attn_sink, a.head_dim**-0.5)
+        o = self._rope(o, fq, inverse=True).reshape(td, a.o_groups, -1)
+        o = R.wo_a_proj(o, w.wo_a)
+        return R.dense(o.flatten(1), w.wo_b)
+
+    def _draft(self):
+        """fastdecode._draft on the last GPU: T - 1 drafted tokens into d_out and their draft
+        distributions into d_probs (one-hot at temperature 0, gumbel-max with d_noise above)."""
+        a = self.a
+        td = self.T - 1
+        last = self.layer_dev[-1]
+        h = self.d_emb.to(R.RDT).unsqueeze(1).repeat(1, a.hc_mult, 1)
+        pre_mix = torch.zeros(td, a.hc_mult, device=last)
+        pre_mix[:, 0] = 1.0
+        pos = self.d_last[0] + 1 + torch.arange(td, device=last)
+        for k, w in enumerate(self.W.mtp):
+            residual = h
+            attn_pre, attn_post, attn_comb = self._hc_mixes(h, w.hc_attn_fn, w.hc_attn_scale, w.hc_attn_base)
+            y = R.rmsnorm(R.hc_pre(h, pre_mix), w.attn_norm, a.norm_eps)
+            y = self._draft_attention(y, w, k, pos)
+            h = R.hc_post(y, residual, attn_post, attn_comb)
+            residual = h
+            ffn_pre, ffn_post, ffn_comb = self._hc_mixes(h, w.hc_ffn_fn, w.hc_ffn_scale, w.hc_ffn_base)
+            y = R.rmsnorm(R.hc_pre(h, attn_pre), w.ffn_norm, a.norm_eps)
+            scores = F.softplus(R.mm(y.float(), w.gate_w)).sqrt()
+            idx = (scores + w.gate_bias).topk(3, dim=-1)[1]
+            wts = scores.gather(1, idx)
+            wts = wts / (wts.sum(dim=-1, keepdim=True) + 1e-20) * a.route_scale
+            slots = idx.to(torch.int32) + k * 128
+            out = S.moe_forward_sm70_cuda(y, slots, wts, self.dspark_arena, a.swiglu_limit).float()
+            out += R.expert_ffn(y, w.sh_w1, w.sh_w2, w.sh_w3, a.swiglu_limit).float()
+            h = R.hc_post(out.to(R.CDT), residual, ffn_post, ffn_comb)
+            pre_mix = ffn_pre
+        w = self.W.mtp[2]
+        x = R.rmsnorm(R.hc_pre(h, pre_mix), w.norm, a.norm_eps)
+        logits = R.head_logits(x, self.W.head)  # [td, V]
+        prev = self.d_tok[0]
+        temp = self.d_temp[0]
+        for i in range(td):
+            bias = F.linear(w.markov_embed[prev.view(1)], w.markov_head).float()[0]
+            lg = logits[i] + bias
+            greedy = lg.argmax()
+            p = torch.softmax(lg / temp.clamp_min(1e-5), dim=-1)
+            sampled = (torch.log(p.clamp_min(1e-30)) + self.d_noise[i]).argmax()
+            nxt = torch.where(temp > 0, sampled, greedy)
+            onehot = torch.zeros_like(p).scatter_(0, greedy.view(1), 1.0)
+            self.d_probs[i].copy_(torch.where(temp > 0, p, onehot))
+            self.d_out[i] = nxt
+            prev = nxt
+
+    @torch.inference_mode()
+    def draft(self, tok: int, last_main_pos: int, temperature: float = 0.0):
+        """Propose T - 1 tokens after `tok`, whose position is last_main_pos + 1."""
+        last = self.layer_dev[-1]
+        torch.cuda.set_device(last)
+        self.d_emb[0].copy_(self.W.embed[tok])
+        self.d_tok.fill_(tok)
+        self.d_last.fill_(last_main_pos)
+        self.d_temp.fill_(temperature)
+        if temperature > 0:
+            u = torch.rand_like(self.d_noise).clamp_min(1e-30)
+            self.d_noise.copy_(-torch.log(-torch.log(u)))
+        t0 = time.perf_counter()
+        if not self.use_graphs:
+            self._draft()
+        else:
+            if self.g_draft is None:
+                side = torch.cuda.Stream()
+                side.wait_stream(torch.cuda.current_stream())
+                with torch.cuda.stream(side):
+                    self._draft()
+                torch.cuda.current_stream().wait_stream(side)
+                self.g_draft = torch.cuda.CUDAGraph()
+                with torch.cuda.graph(self.g_draft, pool=torch.cuda.graph_pool_handle(),
+                                      stream=self.cap_streams[last]):
+                    self._draft()
+            self.g_draft.replay()
+        self.stats["draft_s"] = self.stats.get("draft_s", 0.0) + time.perf_counter() - t0
+        return self.d_out, self.d_probs

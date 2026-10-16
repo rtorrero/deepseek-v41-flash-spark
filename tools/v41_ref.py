@@ -559,6 +559,14 @@ def rms_rsqrt(x: torch.Tensor, eps: float) -> torch.Tensor:
     return tiled_rows(lambda t: torch.rsqrt(t.square().mean(-1, keepdim=True) + eps), x)
 
 
+def unit_rms(x: torch.Tensor) -> torch.Tensor:
+    """x scaled to unit RMS per row, in fp32, then cast to the compute dtype. For an input that
+    only feeds a linear map and then an RMSNorm (the DSpark main_proj), the result is the same up
+    to the norm's eps, and the residual-stream magnitudes (~1e5) never meet fp16's range."""
+    xf = x.float()
+    return (xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + 1e-30)).to(CDT)
+
+
 def rmsnorm(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
     """Normalised in fp32; a residual-dtype input comes back in the compute dtype."""
     dtype = CDT if x.dtype == RDT else x.dtype
