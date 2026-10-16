@@ -35,9 +35,15 @@
  *   s [N, K/32] uint8  UE8M0, value 2**(b-127)
  */
 
+#define _GNU_SOURCE
+#include <errno.h>
 #include <math.h>
 #include <stdint.h>
 #include <string.h>
+#ifdef __linux__
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 
 #ifdef __AVX2__
 #include <immintrin.h>
@@ -70,6 +76,27 @@ int fp4_cpu_max_threads(void) { return 1; }
 int fp4_cpu_thread_limit(void) { return 1; }
 #endif
 
+/* ------------------------------------------------------------------ NUMA placement
+ * On a host whose NUMA nodes each own one memory channel (EPYC in NPS4 with half the slots
+ * filled, as on the V100 box), memory first-touched by one thread lands on one channel and a
+ * GEMV over it runs at a quarter of the box's bandwidth. Interleaving the arena's pages over all
+ * nodes before anything is written spreads every expert over every channel. Returns 0 or errno. */
+int fp4_cpu_interleave(void *p, long len, unsigned long nodemask) {
+#if defined(__linux__) && defined(SYS_mbind)
+    const long page = sysconf(_SC_PAGESIZE);
+    const uintptr_t a = ((uintptr_t)p + (uintptr_t)page - 1) & ~((uintptr_t)page - 1);
+    const uintptr_t e = ((uintptr_t)p + (uintptr_t)len) & ~((uintptr_t)page - 1);
+    if (e <= a) return 0;
+    /* MPOL_INTERLEAVE == 3 */
+    if (syscall(SYS_mbind, (void *)a, (unsigned long)(e - a), 3, &nodemask, sizeof(nodemask) * 8, 0) != 0)
+        return errno;
+    return 0;
+#else
+    (void)p; (void)len; (void)nodemask;
+    return ENOSYS;
+#endif
+}
+
 /* ------------------------------------------------------------------ scalar reference */
 /* Kept in the library on purpose: the tests compare the vector path against it, so a broken
  * intrinsic shows up as a mismatch between two functions in the same file rather than as a
@@ -101,6 +128,57 @@ void fp4_gemv_ref(const uint8_t *w, const uint8_t *s, const float *x, float *y, 
     }
 }
 
+/* ------------------------------------------------------------------ int8 path
+ * The fp32 kernel spends its time on decode and per-group horizontal sums, not on DDR4: 13-16 GB/s
+ * on a 16-core Zen 2 that streams 54 GB/s. This one quantises x once per call to int8 per 32-group
+ * (scale amax/127, the activation side of llama.cpp's Q8_0), permuted so a group's 16 even
+ * elements come first and its 16 odd ones second -- the order the low and high nibbles of the
+ * group's 16 bytes give. The weights decode to 2*E2M1 as int8 {0,+-1,+-2,+-3,+-4,+-6,+-8,+-12} with
+ * one pshufb, maddubs+madd sum the products exactly in int32, and a group costs one fma. The only
+ * new rounding is the activation's, ~0.4% per element, averaged over K. */
+static const int8_t FP4_I8[16] = {0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12};
+
+static void fp4_quant_x(const float *x, long K, int8_t *xq, float *xd) {
+    for (long g = 0; g < K / FP4_GROUP; ++g) {
+        const float *xg = x + g * FP4_GROUP;
+        float amax = 0.0f;
+        for (int j = 0; j < FP4_GROUP; ++j) amax = fmaxf(amax, fabsf(xg[j]));
+        const float d = amax / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
+        xd[g] = d * 0.5f; /* folds the weights' factor of two */
+        for (int i = 0; i < 16; ++i) {
+            xq[g * FP4_GROUP + i] = (int8_t)lrintf(xg[2 * i] * id);
+            xq[g * FP4_GROUP + 16 + i] = (int8_t)lrintf(xg[2 * i + 1] * id);
+        }
+    }
+}
+
+static inline float ue8m0(uint8_t b) {
+    const uint32_t sb = ((uint32_t)b) << 23;
+    float f;
+    memcpy(&f, &sb, sizeof(f));
+    return f;
+}
+
+void fp4_gemv_q8_ref(const uint8_t *w, const uint8_t *s, const float *x, float *y, long N, long K) {
+    const long NG = K / FP4_GROUP;
+    int8_t xq[K];
+    float xd[NG];
+    fp4_quant_x(x, K, xq, xd);
+    for (long n = 0; n < N; ++n) {
+        const uint8_t *wp = w + n * (K / 2);
+        float acc = 0.0f;
+        for (long g = 0; g < NG; ++g) {
+            int32_t isum = 0;
+            for (int i = 0; i < 16; ++i) {
+                const uint8_t byte = wp[g * 16 + i];
+                isum += FP4_I8[byte & 15] * xq[g * FP4_GROUP + i] + FP4_I8[byte >> 4] * xq[g * FP4_GROUP + 16 + i];
+            }
+            acc += (float)isum * (ue8m0(s[n * NG + g]) * xd[g]);
+        }
+        y[n] = acc;
+    }
+}
+
 /* ------------------------------------------------------------------ AVX2 */
 #ifdef __AVX2__
 
@@ -123,6 +201,48 @@ static inline float hsum256(__m256 v) {
     lo = _mm_hadd_ps(lo, lo);
     lo = _mm_hadd_ps(lo, lo);
     return _mm_cvtss_f32(lo);
+}
+
+void fp4_gemv_q8(const uint8_t *w, const uint8_t *s, const float *x, float *y, long N, long K) {
+    const long NG = K / FP4_GROUP;
+    int8_t xq[K];
+    float xd[NG];
+    fp4_quant_x(x, K, xq, xd);
+    const __m256i lut = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)FP4_I8));
+    const __m128i m15 = _mm_set1_epi8(0x0F);
+    const __m256i ones = _mm256_set1_epi16(1);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (long n = 0; n < N; ++n) {
+        const uint8_t *wp = w + n * (K / 2);
+        const uint8_t *sp = s + n * NG;
+        __m256 acc0 = _mm256_setzero_ps(), acc1 = _mm256_setzero_ps();
+        long g = 0;
+        for (; g + 1 < NG; g += 2) {
+            const __m128i b0 = _mm_loadu_si128((const __m128i *)(wp + g * 16));
+            const __m128i b1 = _mm_loadu_si128((const __m128i *)(wp + g * 16 + 16));
+            const __m256i w0 = _mm256_shuffle_epi8(lut, _mm256_set_m128i(
+                _mm_and_si128(_mm_srli_epi16(b0, 4), m15), _mm_and_si128(b0, m15)));
+            const __m256i w1 = _mm256_shuffle_epi8(lut, _mm256_set_m128i(
+                _mm_and_si128(_mm_srli_epi16(b1, 4), m15), _mm_and_si128(b1, m15)));
+            const __m256i x0 = _mm256_loadu_si256((const __m256i *)(xq + g * FP4_GROUP));
+            const __m256i x1 = _mm256_loadu_si256((const __m256i *)(xq + g * FP4_GROUP + FP4_GROUP));
+            const __m256i p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_sign_epi8(w0, w0), _mm256_sign_epi8(x0, w0)), ones);
+            const __m256i p1 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_sign_epi8(w1, w1), _mm256_sign_epi8(x1, w1)), ones);
+            acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p0), _mm256_set1_ps(ue8m0(sp[g]) * xd[g]), acc0);
+            acc1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p1), _mm256_set1_ps(ue8m0(sp[g + 1]) * xd[g + 1]), acc1);
+        }
+        for (; g < NG; ++g) {
+            const __m128i b0 = _mm_loadu_si128((const __m128i *)(wp + g * 16));
+            const __m256i w0 = _mm256_shuffle_epi8(lut, _mm256_set_m128i(
+                _mm_and_si128(_mm_srli_epi16(b0, 4), m15), _mm_and_si128(b0, m15)));
+            const __m256i x0 = _mm256_loadu_si256((const __m256i *)(xq + g * FP4_GROUP));
+            const __m256i p0 = _mm256_madd_epi16(_mm256_maddubs_epi16(_mm256_sign_epi8(w0, w0), _mm256_sign_epi8(x0, w0)), ones);
+            acc0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p0), _mm256_set1_ps(ue8m0(sp[g]) * xd[g]), acc0);
+        }
+        y[n] = hsum256(_mm256_add_ps(acc0, acc1));
+    }
 }
 
 void fp4_gemv(const uint8_t *w, const uint8_t *s, const float *x, float *y, long N, long K) {
@@ -178,6 +298,10 @@ void fp4_gemv(const uint8_t *w, const uint8_t *s, const float *x, float *y, long
 
 void fp4_gemv(const uint8_t *w, const uint8_t *s, const float *x, float *y, long N, long K) {
     fp4_gemv_ref(w, s, x, y, N, K);
+}
+
+void fp4_gemv_q8(const uint8_t *w, const uint8_t *s, const float *x, float *y, long N, long K) {
+    fp4_gemv_q8_ref(w, s, x, y, N, K);
 }
 
 #endif /* __AVX2__ */

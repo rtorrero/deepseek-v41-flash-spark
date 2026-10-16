@@ -77,6 +77,9 @@ class CpuKernels:
     def __init__(self, path: str = SO_PATH):
         self.path = path
         self.lib = None
+        # The int8 kernel quantises x per 32-group (~5e-3 relative on a GEMV) and is what makes
+        # the tier memory-bound; DSV41_CPU_INT8=0 selects the exact fp32 kernel.
+        self.int8 = os.environ.get("DSV41_CPU_INT8", "1") != "0"
         if os.path.exists(path):
             lib = ctypes.CDLL(path)
             lib.fp4_gemv_ref.restype = None
@@ -84,6 +87,12 @@ class CpuKernels:
                                          ctypes.c_void_p, ctypes.c_long, ctypes.c_long]
             lib.fp4_gemv.restype = None
             lib.fp4_gemv.argtypes = lib.fp4_gemv_ref.argtypes
+            lib.fp4_gemv_q8.restype = None
+            lib.fp4_gemv_q8.argtypes = lib.fp4_gemv_ref.argtypes
+            lib.fp4_gemv_q8_ref.restype = None
+            lib.fp4_gemv_q8_ref.argtypes = lib.fp4_gemv_ref.argtypes
+            lib.fp4_cpu_interleave.restype = ctypes.c_int
+            lib.fp4_cpu_interleave.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_ulong]
             lib.fp4_swiglu.restype = None
             lib.fp4_swiglu.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
                                        ctypes.c_long, ctypes.c_float, ctypes.c_float]
@@ -118,10 +127,23 @@ class CpuKernels:
         return self.lib.fp4_cpu_max_threads() if self.lib is not None else 0
 
     def gemv(self, w: torch.Tensor, s: torch.Tensor, x: torch.Tensor, out: torch.Tensor,
-             ref: bool = False) -> None:
+             ref: bool = False, int8: bool | None = None) -> None:
         n, k = out.numel(), x.numel()
-        fn = self.lib.fp4_gemv_ref if ref else self.lib.fp4_gemv
+        if self.int8 if int8 is None else int8:
+            fn = self.lib.fp4_gemv_q8_ref if ref else self.lib.fp4_gemv_q8
+        else:
+            fn = self.lib.fp4_gemv_ref if ref else self.lib.fp4_gemv
         fn(w.data_ptr(), s.data_ptr(), x.data_ptr(), out.data_ptr(), n, k)
+
+    def interleave(self, t: torch.Tensor) -> bool:
+        """Spread `t`'s pages over every NUMA node. Must run before the first write; True on success."""
+        if self.lib is None or t.numel() == 0:
+            return False
+        nodes = numa_nodes()
+        if nodes < 2:
+            return False
+        mask = (1 << nodes) - 1
+        return self.lib.fp4_cpu_interleave(t.data_ptr(), t.numel() * t.element_size(), mask) == 0
 
     def swiglu(self, gate: torch.Tensor, up: torch.Tensor, out: torch.Tensor,
                limit: float, weight: float) -> None:
@@ -130,6 +152,27 @@ class CpuKernels:
 
 
 _KERNELS: CpuKernels | None = None
+
+
+def numa_nodes() -> int:
+    try:
+        return sum(d.startswith("node") and d[4:].isdigit() for d in os.listdir("/sys/devices/system/node"))
+    except OSError:
+        return 1
+
+
+def physical_cores() -> int:
+    """Cores, not SMT threads: the tier is bandwidth-bound and a second thread per core only adds
+    contention (16 threads beat 32 on the 16-core EPYC 7302)."""
+    cores = set()
+    try:
+        for cpu in os.sched_getaffinity(0):
+            base = f"/sys/devices/system/cpu/cpu{cpu}/topology"
+            with open(f"{base}/physical_package_id") as f1, open(f"{base}/core_id") as f2:
+                cores.add((f1.read().strip(), f2.read().strip()))
+    except OSError:
+        return os.cpu_count() or 1
+    return len(cores) or (os.cpu_count() or 1)
 
 
 def kernels(threads: int | None = None) -> CpuKernels:
@@ -145,7 +188,7 @@ def kernels(threads: int | None = None) -> CpuKernels:
         _KERNELS = CpuKernels()
         n = threads if threads is not None else int(os.environ.get("DSV41_CPU_THREADS", 0) or 0)
         if _KERNELS.available():
-            _KERNELS.set_threads(n or (os.cpu_count() or 1))
+            _KERNELS.set_threads(n or physical_cores())
     elif threads is not None and _KERNELS.available():
         _KERNELS.set_threads(threads)
     return _KERNELS
@@ -175,7 +218,7 @@ class ExpertArenaCPU:
     arithmetic has to be paid against unpinned memory.
     """
 
-    def __init__(self, slots: int, pin_memory: bool = False):
+    def __init__(self, slots: int, pin_memory: bool = False, interleave: bool = True):
         self.slots = slots
         self.pin_memory = pin_memory
         kw = dict(dtype=torch.uint8, pin_memory=pin_memory)
@@ -185,6 +228,10 @@ class ExpertArenaCPU:
         self.s3 = torch.empty((slots, INTER, SG1), **kw)
         self.w2 = torch.empty((slots, DIM, KB2), **kw)
         self.s2 = torch.empty((slots, DIM, SG2), **kw)
+        # Pinned pages are already placed by the allocator, so only pageable arenas interleave.
+        self.interleaved = (interleave and not pin_memory and kernels().available()
+                            and all(kernels().interleave(t) for t in (self.w1, self.s1, self.w3,
+                                                                     self.s3, self.w2, self.s2)))
 
     @property
     def bytes_per_slot(self) -> int:

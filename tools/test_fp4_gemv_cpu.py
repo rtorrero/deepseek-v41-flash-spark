@@ -56,6 +56,8 @@ def test_gemv() -> None:
         check("compiled kernel present", False, f"run: {C.CpuKernels.build_hint()}")
         return
     check("compiled kernel present", True, cache.path)
+    int8_default = cache.int8
+    cache.int8 = False
 
     g = torch.Generator().manual_seed(5)
     for n, label in ((64, "small"), (C.INTER, "w1/w3 shape 2304x5120")):
@@ -69,6 +71,14 @@ def test_gemv() -> None:
         rel = lambda a, b: ((a - b).abs().max() / b.abs().max().clamp_min(1e-30)).item()
         check(f"{label}: AVX2 vs scalar C", rel(y_avx, y_ref) < 1e-6, f"rel {rel(y_avx, y_ref):.2e}")
         check(f"{label}: AVX2 vs torch fp32", rel(y_avx, y_torch) < 1e-6, f"rel {rel(y_avx, y_torch):.2e}")
+        y_q8 = torch.empty(n, dtype=torch.float32)
+        y_q8r = torch.empty(n, dtype=torch.float32)
+        cache.gemv(w, s, x, y_q8, int8=True)
+        cache.gemv(w, s, x, y_q8r, ref=True, int8=True)
+        check(f"{label}: int8 AVX2 vs int8 scalar C", rel(y_q8, y_q8r) < 1e-5, f"rel {rel(y_q8, y_q8r):.2e}")
+        check(f"{label}: int8 vs fp32 (activation rounding only)", rel(y_q8, y_ref) < 2e-2,
+              f"rel {rel(y_q8, y_ref):.2e}")
+    cache.int8 = int8_default
 
 
 def test_expert() -> None:
@@ -81,8 +91,11 @@ def test_expert() -> None:
     arena.load_slot(0, w1, s1, w2, s2, w3, s3)
 
     x = torch.randn(1, C.DIM, generator=g, dtype=torch.float32) * 0.5
+    cache = C.kernels()
+    int8_default, cache.int8 = cache.int8, False
     y_c = C.expert_forward_slot(x, 0, arena, swiglu_limit=10.0, weights=torch.ones(1),
                                 out_dtype=torch.float32)
+    cache.int8 = int8_default
     y_t = C.expert_forward(x, None, w1, s1, w2, s2, w3, s3, swiglu_limit=10.0,
                            weights=torch.ones(1), out_dtype=torch.float32)
     check("no NaN/Inf in the C path", torch.isfinite(y_c).all().item())
@@ -104,6 +117,23 @@ def test_expert() -> None:
     rel = lambda a, b: ((a.double() - b).abs().max() / b.abs().max()).item()
     check("C path vs fp64 oracle", rel(y_c, y64) < 1e-4, f"rel {rel(y_c, y64):.2e}")
     check("torch path vs fp64 oracle", rel(y_t, y64) < 1e-4, f"rel {rel(y_t, y64):.2e}")
+    # The int8 path is held to the oracle at activations that mostly stay inside the SwiGLU
+    # clamp. At x * 0.5 these random experts saturate 99.5% of `up` at +-10, so a 5e-3 error on a
+    # pre-activation in the thousands flips whole elements of h: a property of the synthetic
+    # weights, not of the kernel.
+    xq = x * 2e-3
+    xq64 = xq.to(torch.float64)
+    up_q = xq64 @ w3f64.T
+    y64q = (torch.nn.functional.silu((xq64 @ w1f64.T).clamp(max=10.0)) * up_q.clamp(-10.0, 10.0)) @ w2f64.T
+    cache.int8 = True
+    y_q8 = C.expert_forward_slot(xq, 0, arena, swiglu_limit=10.0, weights=torch.ones(1),
+                                 out_dtype=torch.float32)
+    cache.int8 = int8_default
+    clamped = (up_q.abs() >= 10.0).double().mean().item()
+    check("int8 C path vs fp64 oracle", rel(y_q8, y64q) < 2e-2,
+          f"rel {rel(y_q8, y64q):.2e}, {clamped:.1%} of up clamped")
+    check("arena pages interleaved over the NUMA nodes", arena.interleaved or C.numa_nodes() < 2,
+          f"{C.numa_nodes()} nodes")
     check("C path vs torch path agree to fp32 reduction noise", rel(y_c, y64.double().float()) < 1e-4,
           f"rel {rel(y_c, y_t):.2e}")
 
