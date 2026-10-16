@@ -560,7 +560,8 @@ def rms_rsqrt(x: torch.Tensor, eps: float) -> torch.Tensor:
 
 
 def rmsnorm(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
-    dtype = x.dtype
+    """Normalised in fp32; a residual-dtype input comes back in the compute dtype."""
+    dtype = CDT if x.dtype == RDT else x.dtype
     xf = x.float()
     xf = xf * rms_rsqrt(xf, eps)
     return (w.float() * xf).to(dtype)
@@ -617,8 +618,10 @@ def hc_mixes(x: torch.Tensor, hc_fn, hc_scale, hc_base, args: Args):
 
 
 def hc_pre(x: torch.Tensor, pre_mix: torch.Tensor) -> torch.Tensor:
-    """[s, hc, d] residual streams -> the [s, d] sublayer input, in the compute dtype."""
-    return torch.sum(pre_mix.unsqueeze(-1) * x.float(), dim=1).to(CDT)
+    """[s, hc, d] residual streams -> the [s, d] sublayer input, in the residual dtype: the streams
+    reach ~1e5 in the decoder layers, past fp16's 65504, so the cast to the compute dtype waits for
+    the RMSNorm that follows."""
+    return torch.sum(pre_mix.unsqueeze(-1) * x.float(), dim=1).to(RDT)
 
 
 def hc_post(x: torch.Tensor, residual: torch.Tensor, post: torch.Tensor, comb: torch.Tensor) -> torch.Tensor:
