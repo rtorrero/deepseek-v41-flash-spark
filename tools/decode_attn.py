@@ -40,6 +40,7 @@ synchronisation, so the pair captures into a CUDA graph.
 from __future__ import annotations
 
 import os
+from enum import StrEnum
 
 import torch
 import triton
@@ -67,7 +68,7 @@ def _seg(KV, MB, lo, hi, base, q1, q2, m_i, l_i, acc1, acc2, stride_kn, scale,
             k2 = tl.load(kp + (DA + db)[None, :], mask=nm[:, None], other=0.0)
             s += tl.dot(q2, tl.trans(k2), out_dtype=tl.float32)
         else:
-            k2 = tl.zeros((BLOCK_N, DBP), tl.bfloat16)
+            k2 = tl.zeros((BLOCK_N, DBP), k1.dtype)
         s = s * scale
         keep = tl.load(MB + offs_n, mask=nm, other=0) != 0
         s = tl.where(keep[None, :] & nm[None, :], s, float("-inf"))
@@ -78,10 +79,10 @@ def _seg(KV, MB, lo, hi, base, q1, q2, m_i, l_i, acc1, acc2, stride_kn, scale,
         l_i = l_i * alpha + tl.sum(p, 1)
         acc1 = acc1 * alpha[:, None]
         acc2 = acc2 * alpha[:, None]
-        ph = p.to(tl.bfloat16)
+        ph = p.to(k1.dtype)
         acc1 += tl.dot(ph, k1, out_dtype=tl.float32)
         if PV_SPLIT:
-            pl = (p - ph.to(tl.float32)).to(tl.bfloat16)
+            pl = (p - ph.to(tl.float32)).to(k1.dtype)
             acc1 += tl.dot(pl, k1, out_dtype=tl.float32)
         if DB > 0:
             acc2 += tl.dot(ph, k2, out_dtype=tl.float32)
@@ -114,7 +115,7 @@ def _dattn_kernel(Q, KV1, KV2, MSK, SINK, OUT, MP, LP,
     if DB > 0:  # head dims that are not a power of two (D = DA + DB); compile-time branch
         q2 = tl.load(qb + (DA + db)[None, :], mask=h_mask[:, None], other=0.0)
     else:
-        q2 = tl.zeros((BLOCK_H, DBP), tl.bfloat16)
+        q2 = tl.zeros((BLOCK_H, DBP), q1.dtype)
 
     per = tl.cdiv(N, SPLIT)
     n_lo = pid_s * per
@@ -138,9 +139,9 @@ def _dattn_kernel(Q, KV1, KV2, MSK, SINK, OUT, MP, LP,
         sink = tl.load(SINK + offs_h, mask=h_mask, other=0.0).to(tl.float32)
         denom = l_i + tl.exp(sink - m_i)  # all-masked row: exp(sink + 1e30) = inf -> o = 0
         ob = OUT + pid_t * stride_ot + offs_h[:, None] * stride_oh
-        tl.store(ob + da[None, :], (acc1 / denom[:, None]).to(tl.bfloat16), mask=h_mask[:, None])
+        tl.store(ob + da[None, :], (acc1 / denom[:, None]).to(OUT.dtype.element_ty), mask=h_mask[:, None])
         if DB > 0:
-            tl.store(ob + (DA + db)[None, :], (acc2 / denom[:, None]).to(tl.bfloat16), mask=h_mask[:, None])
+            tl.store(ob + (DA + db)[None, :], (acc2 / denom[:, None]).to(OUT.dtype.element_ty), mask=h_mask[:, None])
     else:
         ob = OUT + pid_t * stride_ot + offs_h[:, None] * stride_oh + pid_s * stride_os
         tl.store(ob + da[None, :], acc1, mask=h_mask[:, None])
@@ -172,7 +173,7 @@ def _dattn_combine(ACC, MP, LP, SINK, OUT, H, D,
     acc = tl.load(ACC + t * stride_at + h * stride_ah + si[:, None] * stride_as + d[None, :],
                   mask=dm[None, :], other=0.0)
     o = tl.sum(acc * wgt[:, None], 0) / denom
-    tl.store(OUT + t * stride_ot + h * stride_oh + d, o.to(tl.bfloat16), mask=dm)
+    tl.store(OUT + t * stride_ot + h * stride_oh + d, o.to(OUT.dtype.element_ty), mask=dm)
 
 
 def _split_d(d: int):
@@ -192,21 +193,59 @@ NUM_WARPS = int(os.environ.get("DSV41_ATTN_WARPS", 4))
 NUM_STAGES = int(os.environ.get("DSV41_ATTN_STAGES", 2))
 
 
+class AttnBackend(StrEnum):
+    """TRITON is the flash-decoding kernel below. BMM is the same math as cuBLAS batched GEMMs plus
+    elementwise softmax: on a V100 the Triton kernel's `tl.dot`s cost 470 us per layer at T=6, the
+    GEMMs run on the tensor cores and the whole call is ~100 us inside a CUDA graph."""
+
+    TRITON = "triton"
+    BMM = "bmm"
+
+
+def default_attn_backend(device: torch.device | None = None) -> AttnBackend:
+    env = os.environ.get("DSV41_ATTN_BACKEND")
+    if env:
+        return AttnBackend(env)
+    major, _ = torch.cuda.get_device_capability(device)
+    return AttnBackend.BMM if major < 8 else AttnBackend.TRITON
+
+
+def decode_attention_bmm(q: torch.Tensor, kv1: torch.Tensor, kv2: torch.Tensor | None,
+                         mask: torch.Tensor, sink: torch.Tensor, scale: float) -> torch.Tensor:
+    """`decode_attention` as batched GEMMs: the 64 heads of a token share its keys, so QK^T and PV
+    are [H, D] x [D, n] products per token. Scores and softmax are fp32; P is rounded once to the
+    input dtype for the PV GEMM, which accumulates in fp32 inside cuBLAS. No host sync."""
+    segs = [kv1] if kv2 is None else [kv1, kv2]
+    s = torch.cat([torch.bmm(q, k.transpose(1, 2)) for k in segs], dim=-1).float() * scale
+    s = s.masked_fill(~mask[:, None, :], float("-inf"))
+    m = s.amax(dim=-1, keepdim=True).clamp_min(NEG)
+    p = torch.exp(s - m)
+    p = (p / (p.sum(dim=-1, keepdim=True) + torch.exp(sink[None, :, None] - m))).to(q.dtype)
+    n1 = kv1.shape[1]
+    o = torch.bmm(p[..., :n1], kv1)
+    if kv2 is not None:
+        o = torch.baddbmm(o, p[..., n1:], kv2)
+    return o
+
+
 def decode_attention(q: torch.Tensor, kv1: torch.Tensor, kv2: torch.Tensor | None,
                      mask: torch.Tensor, sink: torch.Tensor, scale: float,
                      split: int | None = None, pv_split: int | None = None,
-                     block_n: int | None = None) -> torch.Tensor:
-    """q bf16 [T, H, D]; kv1 bf16 [T, N1, D] and optional kv2 bf16 [T, N2, D] (either may be a
-    stride-0 broadcast along T); mask bool [T, N1+N2]; sink fp32 [H] -> o bf16 [T, H, D]."""
+                     block_n: int | None = None, backend: AttnBackend | None = None) -> torch.Tensor:
+    """q [T, H, D]; kv1 [T, N1, D] and optional kv2 [T, N2, D] (either may be a stride-0 broadcast
+    along T); mask bool [T, N1+N2]; sink fp32 [H] -> o [T, H, D]. q and kv share one dtype, bf16
+    or fp16 (SM70, which has no bf16), and o comes back in it."""
     T, H, D = q.shape
     N1 = kv1.shape[1]
     N2 = 0 if kv2 is None else kv2.shape[1]
     N = N1 + N2
     assert kv1.shape[2] == D and mask.shape == (T, N)
     assert q.stride(-1) == 1 and kv1.stride(-1) == 1 and mask.stride(-1) == 1
-    assert q.dtype == torch.bfloat16 and kv1.dtype == torch.bfloat16
+    assert q.dtype in (torch.bfloat16, torch.float16) and kv1.dtype == q.dtype
     if kv2 is not None:
-        assert kv2.shape[2] == D and kv2.stride(-1) == 1 and kv2.dtype == torch.bfloat16
+        assert kv2.shape[2] == D and kv2.stride(-1) == 1 and kv2.dtype == q.dtype
+    if (backend or default_attn_backend(q.device)) is AttnBackend.BMM:
+        return decode_attention_bmm(q, kv1, kv2, mask, sink, scale)
     DA, DB = _split_d(D)   # head_dim 512 is a power of two -> DB = 0 and the second block vanishes
     DBP = max(DB, 16)
     bn = BLOCK_N if block_n is None else block_n
@@ -218,7 +257,7 @@ def decode_attention(q: torch.Tensor, kv1: torch.Tensor, kv2: torch.Tensor | Non
     msk = mask if mask.dtype == torch.int8 else mask.view(torch.int8)  # metadata-only, graph-safe
     k2 = kv1 if kv2 is None else kv2
     s2t, s2n = k2.stride(0), k2.stride(1)
-    o = torch.empty(T, H, D, dtype=torch.bfloat16, device=q.device)
+    o = torch.empty(T, H, D, dtype=q.dtype, device=q.device)
     grid = (triton.cdiv(H, BLOCK_H), T, sp)
     args = (q, kv1, k2, msk, sink)
     common = dict(DA=DA, DB=DB, DBP=DBP, BLOCK_H=BLOCK_H, BLOCK_N=bn, PV_SPLIT=pv,
@@ -251,4 +290,4 @@ def decode_attention_ref(q, kv, mask, sink, scale):
     mx = scores.amax(dim=-1, keepdim=True).clamp_min(NEG)
     p = torch.exp(scores - mx)
     denom = p.sum(-1, keepdim=True) + torch.exp(sink[None, :, None] - mx)
-    return torch.einsum("thn,tnd->thd", p / denom, kv.float()).to(torch.bfloat16)
+    return torch.einsum("thn,tnd->thd", p / denom, kv.float()).to(q.dtype)
