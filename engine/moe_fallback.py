@@ -54,6 +54,8 @@ def moe_forward(x: torch.Tensor, slots: torch.Tensor, weights: torch.Tensor, are
     K = slots.size(1)
     parts = torch.zeros(T * K, D, dtype=torch.float32, device=x.device)
     for s in torch.unique(slots).tolist():
+        if s < 0:  # not resident in this arena (engine/tiered.py's CPU tier): contributes nothing here
+            continue
         w1 = R.dequant_fp4_packed(arena.w1[s], arena.s1[s])
         w2 = R.dequant_fp4_packed(arena.w2[s], arena.s2[s])
         w3 = R.dequant_fp4_packed(arena.w3[s], arena.s3[s])

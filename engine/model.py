@@ -55,6 +55,16 @@ MM_TILE = 16
 # offset-invariant, so it can use a bigger tile.
 ATTN_TILE = 64
 KEY_BLOCK = 512  # indexer score tile along the compressed-key axis (= index_topk)
+# DSV41_CHECK_FINITE=1 reports the first non-finite tensor per layer (attention, MoE parts, residual)
+CHECK_FINITE = os.environ.get("DSV41_CHECK_FINITE", "0") == "1"
+
+
+def _finite(name: str, t: torch.Tensor) -> None:
+    if not bool(torch.isfinite(t).all()):
+        tf = t.float()
+        bad = (~torch.isfinite(tf)).sum().item()
+        print(f"NONFINITE {name}: {bad} of {t.numel()} non-finite, max finite |x| "
+              f"{tf[torch.isfinite(tf)].abs().max().item() if bad < t.numel() else float('nan'):.3e}", flush=True)
 R.MM_TILE = MM_TILE
 
 
@@ -74,9 +84,15 @@ class Weights:
     """All non-routed-expert weights on the GPU, bf16 (fp32 where the reference uses fp32)."""
 
     def __init__(self, model_dir: str, index: dict, args: R.Args, device: str, log=print, act_quant: bool = False,
-                 n_layers: int | None = None, load_mtp: bool = True, engram_dir: str | None = None):
+                 n_layers: int | None = None, load_mtp: bool = True, engram_dir: str | None = None,
+                 layer_devices: list[str] | None = None):
+        """`layer_devices[L]` places layer L (and its indexer and Engram weights) on its own device;
+        the embedding goes with layer 0 and the final norm and LM head with the last layer."""
         self.args, self.device = args, device
         n_load = args.n_layers if n_layers is None else n_layers
+        self.layer_dev = list(layer_devices) if layer_devices else [device] * n_load
+        assert len(self.layer_dev) >= n_load, (len(self.layer_dev), n_load)
+        last_dev = self.layer_dev[n_load - 1]
         wm = index["weight_map"]
         handles = {}
 
@@ -99,17 +115,18 @@ class Weights:
         # same weights and the 2.65 GB fp32 copy disappears (= ~140 more expert slots).
         # ... and, with DSV41_HEAD_FMT, in fp8 or fp4 instead: the head is read in full on every
         # decode step, so its stored format is worth as much as a dense projection group's.
-        self.head = R.make_head(get("head.weight").to(device))
-        self.norm = get("norm.weight").to(device).to(R.CDT)
+        self.head = R.make_head(get("head.weight").to(last_dev))
+        self.norm = get("norm.weight").to(last_dev).to(R.CDT)
         self.layers = []
         self.indexers = {}
         self.engram = {}
         for L in range(n_load):
-            self.layers.append(R.LayerWeights(get, L, args, device))
+            dev_l = self.layer_dev[L]
+            self.layers.append(R.LayerWeights(get, L, args, dev_l))
             if L in args.index_source_layers:
-                self.indexers[L] = IndexerWeights(get, f"layers.{L}.attn.", L in args.kv_source_layers, device)
+                self.indexers[L] = IndexerWeights(get, f"layers.{L}.attn.", L in args.kv_source_layers, dev_l)
             if L in args.engram_layer_ids:
-                self.engram[L] = R.EngramWeights(get, L, device)
+                self.engram[L] = R.EngramWeights(get, L, dev_l)
             if L % 10 == 9:
                 log(f"weights: layer {L} loaded ({time.time() - t0:.0f}s)")
             for f in list(handles):
@@ -180,23 +197,46 @@ class MTPWeights:
 
 # ----------------------------------------------------------------------------- caches
 class Caches:
-    def __init__(self, args: R.Args, max_seq: int, device: str):
+    def __init__(self, args: R.Args, max_seq: int, device: str, layer_devices: list[str] | None = None):
+        """With `layer_devices`, each layer's caches live on its layer's device, and the shared
+        compressed/index caches of a KV-source layer are mirrored on every later device that reads
+        them; `sync_rows` keeps the mirrors current, one appended row range at a time."""
         self.args, self.max_seq, self.device = args, max_seq, device
+        self.layer_dev = list(layer_devices) if layer_devices else [device] * args.n_layers
         d = args.head_dim
-        self.win = [torch.zeros(RING, d, dtype=R.CDT, device=device) for _ in range(args.n_layers)]
+        self.win = [torch.zeros(RING, d, dtype=R.CDT, device=self.layer_dev[L]) for L in range(args.n_layers)]
         self.mtp_win = [torch.zeros(RING, d, dtype=R.CDT, device=device) for _ in range(3)]
         self.ckv = {}
         self.ik = {}
         self.pending = {}  # ratio-2 sources: (kv fp32 [512], score fp32 [512]) of an unpaired position, or None
+        self.mirrors = {}  # (L, device) -> (ckv, ik) copies of a KV-source layer's shared caches
         for L in args.kv_source_layers:
             r = args.compress_ratios[L]
             n = max_seq // r + 1
-            self.ckv[L] = torch.zeros(n, d, dtype=R.CDT, device=device)
-            self.ik[L] = torch.zeros(n, args.index_head_dim, dtype=R.CDT, device=device)
+            dev_l = self.layer_dev[L]
+            self.ckv[L] = torch.zeros(n, d, dtype=R.CDT, device=dev_l)
+            self.ik[L] = torch.zeros(n, args.index_head_dim, dtype=R.CDT, device=dev_l)
             self.pending[L] = None
+            for dev in dict.fromkeys(self.layer_dev[L + 1:]):
+                if dev != dev_l:
+                    self.mirrors[(L, str(torch.device(dev)))] = (torch.zeros_like(self.ckv[L], device=dev),
+                                              torch.zeros_like(self.ik[L], device=dev))
         self.len = 0  # number of valid positions
         # per-chunk memory for rollback of the compressor state
         self._chunk_inputs = {}  # L -> (S, kv [T,512] fp32, score [T,512] fp32, pending_before)
+
+    def shared_on(self, L: int, dev) -> tuple[torch.Tensor, torch.Tensor]:
+        """Layer L's (ckv, ik) as seen from `dev`: the originals or their mirror there."""
+        if str(self.ckv[L].device) == str(torch.device(dev)):
+            return self.ckv[L], self.ik[L]
+        return self.mirrors[(L, str(torch.device(dev)))]
+
+    def sync_rows(self, L: int, j0: int, nj: int) -> None:
+        """Copy rows [j0, j0+nj) of layer L's shared caches to every mirror."""
+        for (src, _dev), (ckv, ik) in self.mirrors.items():
+            if src == L:
+                ckv[j0:j0 + nj].copy_(self.ckv[L][j0:j0 + nj], non_blocking=True)
+                ik[j0:j0 + nj].copy_(self.ik[L][j0:j0 + nj], non_blocking=True)
 
     def rollback(self, n: int):
         """Discard everything at positions >= n.
@@ -226,6 +266,7 @@ class Caches:
 
 class Shared:
     def __init__(self):
+        self.src = None  # the KV-source layer that ckv/ik belong to
         self.ckv = None
         self.ik = None
         self.ratio = 0
@@ -238,12 +279,16 @@ class Model:
     def __init__(self, W: Weights, store, caches: Caches, moe_fn, act_quant: bool = False):
         self.W, self.store, self.c, self.moe_fn = W, store, caches, moe_fn
         self.args = W.args
-        self.dev = W.device
         a = self.args
-        self.freqs_c = R.precompute_freqs_cis(a.rope_head_dim, caches.max_seq + 8, a.original_seq_len, a.compress_rope_theta,
-                                              a.rope_factor, a.beta_fast, a.beta_slow, self.dev)
-        self.freqs_w = R.precompute_freqs_cis(a.rope_head_dim, caches.max_seq + 8, 0, a.rope_theta, a.rope_factor,
-                                              a.beta_fast, a.beta_slow, self.dev)
+        self.layer_dev = W.layer_dev
+        self._freqs = {}
+        for dev in dict.fromkeys([W.device] + list(W.layer_dev)):
+            self._freqs[str(torch.device(dev))] = (
+                R.precompute_freqs_cis(a.rope_head_dim, caches.max_seq + 8, a.original_seq_len, a.compress_rope_theta,
+                                       a.rope_factor, a.beta_fast, a.beta_slow, dev),
+                R.precompute_freqs_cis(a.rope_head_dim, caches.max_seq + 8, 0, a.rope_theta, a.rope_factor,
+                                       a.beta_fast, a.beta_slow, dev))
+        self._set_dev(W.layer_dev[0])
         self.tap = None  # optional diagnostic hook: callable(name, L, tensor)
         self.engram_rows = None  # callable (layer, hashes [T,24]) -> [T,24,256] float32
         self.hash_state = None  # reference NgramHashState
@@ -255,6 +300,27 @@ class Model:
     def _tap(self, name, L, t):
         if self.tap is not None:
             self.tap(name, L, t)
+
+    def _set_dev(self, dev) -> None:
+        self.dev = str(torch.device(dev))
+        self.freqs_c, self.freqs_w = self._freqs[self.dev]
+        if self.dev.startswith("cuda"):
+            torch.cuda.set_device(self.dev)
+
+    def _enter(self, L: int, h, pre_mix, sh: "Shared"):
+        """Move the stream to layer L's device: the residual, the mixing weights and whatever the
+        Shared state points at (the source layer's caches, through their mirror there)."""
+        dev = str(torch.device(self.layer_dev[L])) if L < len(self.layer_dev) else self.dev
+        if dev == self.dev:
+            return h, pre_mix
+        self._set_dev(dev)
+        if sh.src is not None:
+            sh.ckv, sh.ik = self.c.shared_on(sh.src, dev)
+        if sh.topk is not None:
+            sh.topk = sh.topk.to(dev)
+        if sh.candidates is not None:
+            sh.candidates = sh.candidates.to(dev)
+        return h.to(dev), pre_mix.to(dev)
 
     # ------------------------------------------------------------------ attention
     def _window_positions(self, pos: torch.Tensor):
@@ -400,8 +466,9 @@ class Model:
                     c.ik[L][j0:j0 + nj] = k
                 lat = torch.cat([latent[:, :-rd], R.apply_rotary(latent[:, -rd:], fj)], dim=-1)
                 c.ckv[L][j0:j0 + nj] = lat
+                c.sync_rows(L, j0, nj)
                 self._tap("latent", L, (j0, lat))
-            sh.ckv, sh.ik, sh.ratio = c.ckv[L], c.ik[L], r
+            sh.ckv, sh.ik, sh.ratio, sh.src = c.ckv[L], c.ik[L], r, L
         assert sh.ratio == r, (L, sh.ratio, r)
         compress_lens = (pos + 1) // r  # visible compressed positions per query
         n_c = int((S + T) // r)
@@ -534,7 +601,17 @@ class Model:
         # plus a Python pass over every (layer, expert) pair in the chunk -- at a 2,048-token chunk
         # that pass was 77 % of prefill (NOTES 2026-09-12). The table is only valid while nothing is
         # evicted, which is exactly the pruned all-resident case; anything else takes the host path.
+        tier = getattr(self, "tier", None)
         lut = getattr(self, "slot_lut", None)
+        if tier is not None and n_experts != 128:
+            # every expert is resident on a GPU or in host RAM (engine/tiered.py): no store lookup
+            routed = tier.forward(L, y, slot_idx, weights, a.swiglu_limit)
+            shared = R.expert_ffn(y, w.sh_w1, w.sh_w2, w.sh_w3, a.swiglu_limit).float()
+            if CHECK_FINITE:
+                _finite(f"L{L} moe_in", y); _finite(f"L{L} routed", routed); _finite(f"L{L} shared", shared)
+            self._tap("moe_routed", L, routed); self._tap("moe_shared", L, shared)
+            self.stats["moe_s"] += time.perf_counter() - t0
+            return (routed + shared).to(R.CDT)
         if lut is not None and n_experts != 128:
             slots = lut[L][slot_idx]
             # every entry of `slot_idx` is resident in both modes, so this is still all hits
@@ -558,6 +635,8 @@ class Model:
         t0 = time.perf_counter()
         y = self.attention(y, w, L, S, sh, ring, freqs, mtp_extra, win_lo=win_lo)
         self.stats["attn_s"] += time.perf_counter() - t0
+        if CHECK_FINITE:
+            _finite(f"L{L} attn_out", y)
         h = R.hc_post(y, residual, attn_post, attn_comb)
         residual = h
         ffn_pre, ffn_post, ffn_comb = R.hc_mixes(h, w.hc_ffn_fn, w.hc_ffn_scale, w.hc_ffn_base, a)
@@ -626,10 +705,13 @@ class Model:
         T = h.size(0)
         sh = Shared()
         src = a.candidate_source_layer
-        sh.ckv, sh.ik, sh.ratio = self.c.ckv[src], self.c.ik[src], self.args.compress_ratios[src]
-        sh.topk, sh.candidates = topk, cand
+        self._set_dev(self.c.ckv[src].device)
+        sh.ckv, sh.ik, sh.ratio, sh.src = self.c.ckv[src], self.c.ik[src], self.args.compress_ratios[src], src
+        sh.topk, sh.candidates = topk.to(self.dev), (cand.to(self.dev) if cand is not None else None)
+        h, pre_mix = h.to(self.dev), pre_mix.to(self.dev)
         main_hiddens = []
         for L in range(src + 1, len(self.W.layers)):
+            h, pre_mix = self._enter(L, h, pre_mix, sh)
             w = self.W.layers[L]
             if L in a.dspark_target_layer_ids:
                 main_hiddens.append(h.float().mean(dim=1))
@@ -661,6 +743,8 @@ class Model:
         assert self.c.len == S, (self.c.len, S)
         T = ids.size(0)
         assert T <= MAX_CHUNK, (T, MAX_CHUNK)
+        self._set_dev(self.layer_dev[0])
+        ids = ids.to(self.dev)
         t0 = time.perf_counter()
         hashes = self.hash_state(ids[None], S)[0] if self.hash_state is not None else None  # [T, 2, 24]
         self.stats["engram_s"] += time.perf_counter() - t0
@@ -672,11 +756,12 @@ class Model:
         n_layers = len(self.W.layers)
         last = a.candidate_source_layer if encoder_only else n_layers - 1
         for L in range(last + 1):
+            h, pre_mix = self._enter(L, h, pre_mix, sh)
             w = self.W.layers[L]
             if L in self.W.engram:
                 t0 = time.perf_counter()
                 li = list(a.engram_layer_ids).index(L)
-                rows = self.engram_rows(L, hashes[:, li, :])
+                rows = self.engram_rows(L, hashes[:, li, :]).to(self.dev)
                 self._tap("engram_rows", L, rows)
                 h = R.engram_forward(h, rows, self.W.engram[L], a)
                 self._tap("engram_out", L, h)
@@ -687,6 +772,10 @@ class Model:
             h, pre_mix = self.block(h, pre_mix, w, L, S, sh, self.c.win[L], freqs, prefill, self.store,
                                     self.store.arena, a.n_routed_experts)
             self._tap("h", L, h); self._tap("pre_mix", L, pre_mix)
+            if CHECK_FINITE:
+                _finite(f"L{L} h", h)
+                if L in (0, 10, 20, 30, 39):
+                    print(f"L{L} max |h| {h.float().abs().max().item():.3e}", flush=True)
         self.c.len = S + T
         self.stats["tokens"] += T
         if encoder_only:
