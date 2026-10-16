@@ -91,6 +91,10 @@ class CpuKernels:
             lib.fp4_gemv_q8.argtypes = lib.fp4_gemv_ref.argtypes
             lib.fp4_gemv_q8_ref.restype = None
             lib.fp4_gemv_q8_ref.argtypes = lib.fp4_gemv_ref.argtypes
+            lib.fp4_gemm_q8.restype = None
+            lib.fp4_gemm_q8.argtypes = lib.fp4_gemv_ref.argtypes + [ctypes.c_long]
+            lib.fp4_gemm_q8_ref.restype = None
+            lib.fp4_gemm_q8_ref.argtypes = lib.fp4_gemm_q8.argtypes
             lib.fp4_cpu_interleave.restype = ctypes.c_int
             lib.fp4_cpu_interleave.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_ulong]
             lib.fp4_swiglu.restype = None
@@ -134,6 +138,13 @@ class CpuKernels:
         else:
             fn = self.lib.fp4_gemv_ref if ref else self.lib.fp4_gemv
         fn(w.data_ptr(), s.data_ptr(), x.data_ptr(), out.data_ptr(), n, k)
+
+    def gemm(self, w: torch.Tensor, s: torch.Tensor, x: torch.Tensor, out: torch.Tensor,
+             ref: bool = False) -> None:
+        """out [M, N] = x [M, K] @ decode(w)^T with int8 activations; the weights are read once."""
+        m, k = x.shape
+        fn = self.lib.fp4_gemm_q8_ref if ref else self.lib.fp4_gemm_q8
+        fn(w.data_ptr(), s.data_ptr(), x.data_ptr(), out.data_ptr(), out.shape[1], k, m)
 
     def interleave(self, t: torch.Tensor) -> bool:
         """Spread `t`'s pages over every NUMA node. Must run before the first write; True on success."""
@@ -302,6 +313,19 @@ def expert_forward(x: torch.Tensor, cache, w1, s1, w2, s2, w3, s3,
         y = torch.empty(DIM, dtype=torch.float32)
         cache.gemv(w2, s2, h, y)
         return y.unsqueeze(0).to(out_dtype)
+
+    if m > 1 and cache is not None and cache.available() and cache.int8:
+        gate = torch.empty(m, INTER, dtype=torch.float32)
+        up = torch.empty(m, INTER, dtype=torch.float32)
+        cache.gemm(w1, s1, x32, gate)
+        cache.gemm(w3, s3, x32, up)
+        if swiglu_limit > 0:
+            gate = gate.clamp(max=swiglu_limit)
+            up = up.clamp(-swiglu_limit, swiglu_limit)
+        h = (torch.nn.functional.silu(gate) * up * weights[:, None]).contiguous()
+        y = torch.empty(m, DIM, dtype=torch.float32)
+        cache.gemm(w2, s2, h, y)
+        return y.to(out_dtype)
 
     w1f = D.dequant_fp4(w1, s1, dtype=torch.float32)
     w3f = D.dequant_fp4(w3, s3, dtype=torch.float32)

@@ -78,6 +78,13 @@ def test_gemv() -> None:
         check(f"{label}: int8 AVX2 vs int8 scalar C", rel(y_q8, y_q8r) < 1e-5, f"rel {rel(y_q8, y_q8r):.2e}")
         check(f"{label}: int8 vs fp32 (activation rounding only)", rel(y_q8, y_ref) < 2e-2,
               f"rel {rel(y_q8, y_ref):.2e}")
+        for m in (2, 9, 17):
+            xm = torch.randn(m, K, generator=g, dtype=torch.float32)
+            ym = torch.empty(m, n, dtype=torch.float32)
+            ymr = torch.empty(m, n, dtype=torch.float32)
+            cache.gemm(w, s, xm, ym)
+            cache.gemm(w, s, xm, ymr, ref=True)
+            check(f"{label}: int8 GEMM M={m} AVX2 vs scalar C", rel(ym, ymr) < 1e-5, f"rel {rel(ym, ymr):.2e}")
     cache.int8 = int8_default
 
 
@@ -137,8 +144,7 @@ def test_expert() -> None:
     check("C path vs torch path agree to fp32 reduction noise", rel(y_c, y64.double().float()) < 1e-4,
           f"rel {rel(y_c, y_t):.2e}")
 
-    # A batch (>1 token) takes the torch path in both, which is the point: the threshold is
-    # explicit rather than accidental. Both weight layouts have to be accepted, because passing
+    # A batch (>1 token) takes the int8 GEMM, or the torch path with DSV41_CPU_INT8=0. Both weight layouts have to be accepted, because passing
     # [M, 1] through `weights[:, None]` would broadcast to [M, M, INTER].
     for shape in ((3,), (3, 1)):
         xb = torch.randn(3, C.DIM, generator=g, dtype=torch.float32) * 0.5
@@ -150,6 +156,15 @@ def test_expert() -> None:
 
 def test_moe_ordering() -> None:
     print("[3] routed MoE matches the GPU reference's grouping and summation order")
+    cache = C.kernels()
+    int8_default, cache.int8 = cache.int8, False  # an ordering test: the exact fp32 kernels
+    try:
+        _moe_ordering()
+    finally:
+        cache.int8 = int8_default
+
+
+def _moe_ordering() -> None:
     n_slots, topk, t = 3, 2, 4
     arena = C.ExpertArenaCPU(n_slots)
     g = torch.Generator().manual_seed(13)

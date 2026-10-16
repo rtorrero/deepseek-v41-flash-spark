@@ -38,6 +38,7 @@
 #define _GNU_SOURCE
 #include <errno.h>
 #include <math.h>
+#include <stdlib.h>
 #include <stdint.h>
 #include <string.h>
 #ifdef __linux__
@@ -179,6 +180,17 @@ void fp4_gemv_q8_ref(const uint8_t *w, const uint8_t *s, const float *x, float *
     }
 }
 
+/* y[m, n] = sum_k W[n, k] x[m, k] for M activation rows, each quantised as in fp4_gemv_q8. The
+ * prefill shape of the RAM tier: an expert's bytes are read once for all of its rows. */
+void fp4_gemm_q8_ref(const uint8_t *w, const uint8_t *s, const float *x, float *y, long N, long K, long M) {
+    for (long m = 0; m < M; ++m) {
+        float *row = (float *)malloc(sizeof(float) * N);
+        fp4_gemv_q8_ref(w, s, x + m * K, row, N, K);
+        memcpy(y + m * N, row, sizeof(float) * N);
+        free(row);
+    }
+}
+
 /* ------------------------------------------------------------------ AVX2 */
 #ifdef __AVX2__
 
@@ -245,6 +257,46 @@ void fp4_gemv_q8(const uint8_t *w, const uint8_t *s, const float *x, float *y, l
     }
 }
 
+#define Q8_MB 8 /* activation rows per pass over a weight row: 8 accumulators stay in registers */
+
+void fp4_gemm_q8(const uint8_t *w, const uint8_t *s, const float *x, float *y, long N, long K, long M) {
+    const long NG = K / FP4_GROUP;
+    int8_t *xq = (int8_t *)aligned_alloc(32, (size_t)((M * K + 31) / 32 * 32));
+    float *xd = (float *)malloc(sizeof(float) * (size_t)(M * NG));
+    for (long m = 0; m < M; ++m) fp4_quant_x(x + m * K, K, xq + m * K, xd + m * NG);
+    const __m256i lut = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)FP4_I8));
+    const __m128i m15 = _mm_set1_epi8(0x0F);
+    const __m256i ones = _mm256_set1_epi16(1);
+#ifdef _OPENMP
+#pragma omp parallel for schedule(static)
+#endif
+    for (long n = 0; n < N; ++n) {
+        const uint8_t *wp = w + n * (K / 2);
+        const uint8_t *sp = s + n * NG;
+        for (long m0 = 0; m0 < M; m0 += Q8_MB) {
+            const int mb = (int)(M - m0 < Q8_MB ? M - m0 : Q8_MB);
+            __m256 acc[Q8_MB];
+            for (int i = 0; i < Q8_MB; ++i) acc[i] = _mm256_setzero_ps();
+            for (long g = 0; g < NG; ++g) {
+                const __m128i b0 = _mm_loadu_si128((const __m128i *)(wp + g * 16));
+                const __m256i w0 = _mm256_shuffle_epi8(lut, _mm256_set_m128i(
+                    _mm_and_si128(_mm_srli_epi16(b0, 4), m15), _mm_and_si128(b0, m15)));
+                const __m256i aw = _mm256_sign_epi8(w0, w0);
+                const float sc = ue8m0(sp[g]);
+                for (int i = 0; i < mb; ++i) {
+                    const long m = m0 + i;
+                    const __m256i xv = _mm256_loadu_si256((const __m256i *)(xq + m * K + g * FP4_GROUP));
+                    const __m256i p = _mm256_madd_epi16(_mm256_maddubs_epi16(aw, _mm256_sign_epi8(xv, w0)), ones);
+                    acc[i] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(p), _mm256_set1_ps(sc * xd[m * NG + g]), acc[i]);
+                }
+            }
+            for (int i = 0; i < mb; ++i) y[(m0 + i) * N + n] = hsum256(acc[i]);
+        }
+    }
+    free(xq);
+    free(xd);
+}
+
 void fp4_gemv(const uint8_t *w, const uint8_t *s, const float *x, float *y, long N, long K) {
     const __m256 mag8 = _mm256_setr_ps(0.0f, 0.5f, 1.0f, 1.5f, 2.0f, 3.0f, 4.0f, 6.0f);
     const __m256i m7 = _mm256_set1_epi32(7);
@@ -302,6 +354,10 @@ void fp4_gemv(const uint8_t *w, const uint8_t *s, const float *x, float *y, long
 
 void fp4_gemv_q8(const uint8_t *w, const uint8_t *s, const float *x, float *y, long N, long K) {
     fp4_gemv_q8_ref(w, s, x, y, N, K);
+}
+
+void fp4_gemm_q8(const uint8_t *w, const uint8_t *s, const float *x, float *y, long N, long K, long M) {
+    fp4_gemm_q8_ref(w, s, x, y, N, K, M);
 }
 
 #endif /* __AVX2__ */
