@@ -331,6 +331,8 @@ def main() -> int:
                          "VRAM in that format: teacher-forced agreement, KL, and free generation")
     ap.add_argument("--codebook-all", action="store_true",
                     help="with --codebook-quality: re-quantize every routed expert (GPU and RAM tiers)")
+    ap.add_argument("--interactive", action="store_true",
+                    help="chat on stdin (multi-turn, /reset clears the history, Ctrl-D quits)")
     ap.add_argument("--decode", default="graphs", choices=("graphs", "steps", "model", "spec"))
     ap.add_argument("--spec", action="store_true", help="load the DSpark drafter (needed for --decode spec)")
     ap.add_argument("--hot-format", default="fp4", choices=("fp4", "cb3"),
@@ -366,6 +368,8 @@ def main() -> int:
     tok = eng.tokenizer
     if args.codebook_quality:
         return codebook_quality(eng, args)
+    if args.interactive:
+        return interactive(eng, args)
     prompts = [args.prompt]
     if args.prompts_file:
         prompts += [
@@ -402,6 +406,41 @@ def main() -> int:
                 log(f"compare {mode} vs {modes[0]}: first {same} tokens identical of {len(ref_out)}; "
                     f"logit rel diff per step {[round(v, 4) for v in rels]}")
     return 0
+
+
+def interactive(eng: "SM70Engine", args) -> int:
+    """A multi-turn chat on stdin; every turn prefills the whole conversation again."""
+    tok = eng.tokenizer
+    history: list[dict] = []
+    print("ready: type a message (/reset clears the conversation, Ctrl-D quits)", flush=True)
+    while True:
+        try:
+            line = input("\n> ").strip()
+        except EOFError:
+            return 0
+        if not line:
+            continue
+        if line == "/reset":
+            history.clear()
+            print("(conversation cleared)")
+            continue
+        history.append({"role": "user", "content": line})
+        text = tok.apply_chat_template(history, add_generation_prompt=True, tokenize=False)
+        ids = tok.encode(text, add_special_tokens=False)
+        if len(ids) + args.max_tokens > eng.caches.max_seq:
+            history[:] = history[-1:]
+            print("(context full: earlier turns dropped)")
+            text = tok.apply_chat_template(history, add_generation_prompt=True, tokenize=False)
+            ids = tok.encode(text, add_special_tokens=False)
+        out, st, _ = eng.generate(ids, args.max_tokens, decode=args.decode)
+        reply = tok.decode([t for t in out if t != tok.eos_token_id])
+        thinking, _, answer = reply.rpartition("</think>")
+        if thinking:
+            print(f"\033[2m{thinking.strip()}\033[0m\n")
+        print(answer.strip())
+        print(f"\033[2m[{st['decode_tokens']} tokens, {st['decode_tps']:.1f} tok/s decode, "
+              f"{st['prefill_tps']:.0f} tok/s prefill of {st['prompt_tokens']}]\033[0m", flush=True)
+        history.append({"role": "assistant", "content": answer.strip()})
 
 
 def _save_route_trace(path: str, rows: list) -> None:
