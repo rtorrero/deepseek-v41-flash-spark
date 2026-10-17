@@ -341,9 +341,13 @@ class TieredExperts:
             if self.hot_format == "cb3":
                 return C3.moe_forward_sm70_cb3(y16, slots, weights, arena, limit)
             return S.moe_forward_sm70_cuda(y16, slots, weights, arena, limit)
-        if self.hot_format == "cb3":
-            return C3.moe_forward_cb3_prefill(y, slots, weights, arena, limit)
-        return K.moe_forward(y, slots, weights, arena, limit)
+        # prefill through the decode kernel, CUDA_MAX_PAIRS pairs per call: an expert is read once per
+        # call at HBM speed, where dequantising it to fp16 in torch per call was 6x slower end to end
+        fn = C3.moe_forward_sm70_cb3 if self.hot_format == "cb3" else S.moe_forward_sm70_cuda
+        step = max(1, S.CUDA_MAX_PAIRS // slots.size(1))
+        y16 = y.to(torch.float16).contiguous()
+        return torch.cat([fn(y16[i : i + step], slots[i : i + step], weights[i : i + step], arena, limit)
+                          for i in range(0, y.size(0), step)])
 
     def _load_gpu(self, key: tuple[int, int], slot: int) -> None:
         dev = self.layer_dev[key[0]]
