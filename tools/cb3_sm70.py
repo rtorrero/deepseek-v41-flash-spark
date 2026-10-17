@@ -33,43 +33,59 @@ class CB3Arena:
     """GPU slots of CB3 experts: per matrix lo [slots, N, K/4], hi [slots, N, K/8], cb [slots, N, 8]
     (FP4 codes) and the FP4 scales s [slots, N, K/32]."""
 
-    def __init__(self, slots: int, device):
+    def __init__(self, slots: int, device, interleave: bool = True):
+        """On "cpu" the arena is the RAM tier's (fp4_expert_cpu.CpuKernels.moe_cb3), each field laid
+        out by fp4_expert_cpu.host_rows like ExpertArenaCPU's."""
         self.slots = slots
         self.device = torch.device(device)
-        u8 = dict(dtype=torch.uint8, device=self.device)
+        if self.device.type == "cpu":
+            import fp4_expert_cpu as C
+
+            def alloc(n, rb):
+                return C.host_rows(slots, n, rb, interleave=interleave)
+        else:
+            def alloc(n, rb):
+                return torch.empty(slots, n, rb, dtype=torch.uint8, device=self.device)
         for name, n, k in MATS:
-            setattr(self, f"{name}_lo", torch.empty(slots, n, k // 4, **u8))
-            setattr(self, f"{name}_hi", torch.empty(slots, n, k // 8, **u8))
-            setattr(self, f"{name}_cb", torch.empty(slots, n, 8, **u8))
-            setattr(self, f"s{name[1]}", torch.empty(slots, n, k // 32, **u8))
+            setattr(self, f"{name}_lo", alloc(n, k // 4))
+            setattr(self, f"{name}_hi", alloc(n, k // 8))
+            setattr(self, f"{name}_cb", alloc(n, 8))
+            setattr(self, f"s{name[1]}", alloc(n, k // 32))
+        self.part_slots = self.w1_lo.shape[0] if self.w1_lo.dim() == 4 else 0
 
     @property
     def bytes_per_slot(self) -> int:
         return CB3_BYTES
 
     def fields(self):
-        """The arena's tensors in a fixed order, for packs."""
+        """The arena's tensors in a fixed order (fp4_cpu.c's fp4_moe_cpu_cb3 takes them so)."""
         out = []
         for name, _, _ in MATS:
             out += [getattr(self, f"{name}_lo"), getattr(self, f"{name}_hi"), getattr(self, f"{name}_cb"),
                     getattr(self, f"s{name[1]}")]
         return out
 
+    def slot_bytes(self, slot: int) -> list[torch.Tensor]:
+        """`slot`'s tensors in `fields()` order, each as its 2-D [N, row] (copies when node-major)."""
+        return [t[slot].reshape(-1, t.shape[-1]) for t in self.fields()]
+
     @torch.no_grad()
     def load_fp4(self, slot: int, sim, w1, s1, w2, s2, w3, s3) -> None:
-        """Convert one FP4 expert (packed codes + scales, any device) into `slot`."""
+        """Convert one FP4 expert (packed codes + scales, any device) into `slot`, on `sim`'s device."""
         for name, w, s in (("w1", w1, s1), ("w3", w3, s3), ("w2", w2, s2)):
-            wd = w.view(torch.uint8).to(self.device)
-            sd = s.view(torch.uint8).to(self.device)
+            wd = w.view(torch.uint8).to(sim.device)
+            sd = s.view(torch.uint8).to(sim.device)
             lo, hi, cb = fp4_to_cb3(wd, sd, sim)
-            getattr(self, f"{name}_lo")[slot].copy_(lo)
-            getattr(self, f"{name}_hi")[slot].copy_(hi)
-            getattr(self, f"{name}_cb")[slot].copy_(cb)
-            getattr(self, f"s{name[1]}")[slot].copy_(sd)
+            for field, src in (("_lo", lo), ("_hi", hi), ("_cb", cb)):
+                dst = getattr(self, f"{name}{field}")[slot]
+                dst.copy_(src.view(dst.shape))
+            dst = getattr(self, f"s{name[1]}")[slot]
+            dst.copy_(sd.view(dst.shape))
 
     def dequant(self, slot: int, name: str, dtype=torch.float16) -> torch.Tensor:
-        lo, hi, cb = (getattr(self, f"{name}_{f}")[slot] for f in ("lo", "hi", "cb"))
-        s = getattr(self, f"s{name[1]}")[slot]
+        lo, hi, cb, s = (t[slot].reshape(-1, t.shape[-1]) for t in (
+            getattr(self, f"{name}_lo"), getattr(self, f"{name}_hi"), getattr(self, f"{name}_cb"),
+            getattr(self, f"s{name[1]}")))
         n, k4 = lo.shape
         k = k4 * 4
         idx = torch.zeros(n, k, dtype=torch.long, device=lo.device)

@@ -42,6 +42,7 @@
 #include <stdint.h>
 #include <string.h>
 #ifdef __linux__
+#include <sched.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #endif
@@ -77,6 +78,40 @@ int fp4_cpu_max_threads(void) { return 1; }
 int fp4_cpu_thread_limit(void) { return 1; }
 #endif
 
+/* ------------------------------------------------------------------ thread pinning
+ * The node-major arena (fp4_cpu_bind_rows) only pays if OpenMP thread t runs on a core of the node
+ * its rows live on. OMP_PROC_BIND would do that, but it also pins the process's main thread to one
+ * core before Python starts, so os.sched_getaffinity sees one CPU. Instead the caller hands over a
+ * CPU set per thread (fp4_cpu_set_pinning) and each kernel thread pins itself on its first call. */
+#define PIN_MAX_THREADS 256
+#define PIN_MAX_CPUS 8
+static int pin_cpus[PIN_MAX_THREADS][PIN_MAX_CPUS];
+static int pin_n = 0, pin_gen = 0;
+
+void fp4_cpu_set_pinning(const int *cpus, int threads, int per_thread) {
+    pin_n = 0;
+    if (threads > PIN_MAX_THREADS || per_thread > PIN_MAX_CPUS) return;
+    for (int t = 0; t < threads; ++t)
+        for (int c = 0; c < PIN_MAX_CPUS; ++c) pin_cpus[t][c] = c < per_thread ? cpus[t * per_thread + c] : -1;
+    pin_n = threads;
+    ++pin_gen;
+}
+
+static void pin_self(int t) {
+#if defined(__linux__) && defined(_OPENMP)
+    static __thread int pinned_gen = 0, pinned_as = -1;
+    if (pin_n == 0 || t >= pin_n || (pinned_gen == pin_gen && pinned_as == t)) return;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    for (int c = 0; c < PIN_MAX_CPUS && pin_cpus[t][c] >= 0; ++c) CPU_SET(pin_cpus[t][c], &set);
+    sched_setaffinity(0, sizeof(set), &set);
+    pinned_gen = pin_gen;
+    pinned_as = t;
+#else
+    (void)t;
+#endif
+}
+
 /* ------------------------------------------------------------------ NUMA placement
  * On a host whose NUMA nodes each own one memory channel (EPYC in NPS4 with half the slots
  * filled, as on the V100 box), memory first-touched by one thread lands on one channel and a
@@ -94,6 +129,36 @@ int fp4_cpu_interleave(void *p, long len, unsigned long nodemask) {
     return 0;
 #else
     (void)p; (void)len; (void)nodemask;
+    return ENOSYS;
+#endif
+}
+
+/* Row-split placement for the fused MoE below: with its OpenMP threads pinned to cores in node order
+ * (fp4_cpu_set_pinning; 4 cores per node here) and its static row split, thread t
+ * reads gate/up row part t and down rows [t*D/T, ...). Putting row part k of
+ * every slot of a [slots, N, row_bytes] tensor on node node0+k (of `parts`) makes every thread read
+ * its own node's memory channel; moe_cpu orders the gate/up rows so that part q of the split is
+ * quarter q of both w1 and w3.
+ * Returns 0 or errno. */
+int fp4_cpu_bind_rows(void *p, long slots, long N, long row_bytes, int node0, int parts) {
+#if defined(__linux__) && defined(SYS_mbind)
+    const long page = sysconf(_SC_PAGESIZE);
+    for (long s = 0; s < slots; ++s)
+        for (int k = 0; k < parts; ++k) {
+            const uintptr_t base = (uintptr_t)p + (uintptr_t)(s * N * row_bytes);
+            uintptr_t a = base + (uintptr_t)(k * N / parts * row_bytes);
+            uintptr_t e = base + (uintptr_t)((k + 1) * N / parts * row_bytes);
+            a = (a + (uintptr_t)page - 1) & ~((uintptr_t)page - 1);
+            e = (e + (uintptr_t)page - 1) & ~((uintptr_t)page - 1);
+            if (e <= a) continue;
+            unsigned long mask = 1UL << (node0 + k);
+            /* MPOL_PREFERRED == 1: the node's pages, falling back elsewhere rather than failing */
+            if (syscall(SYS_mbind, (void *)a, (unsigned long)(e - a), 1, &mask, sizeof(mask) * 8, 0) != 0)
+                return errno;
+        }
+    return 0;
+#else
+    (void)p; (void)slots; (void)N; (void)row_bytes; (void)node0; (void)parts;
     return ENOSYS;
 #endif
 }
@@ -297,6 +362,44 @@ void fp4_gemm_q8(const uint8_t *w, const uint8_t *s, const float *x, float *y, l
     free(xd);
 }
 
+/* ------------------------------------------------------------------ CB3
+ * tools/cb3_sm70.py's format: per row an 8-entry codebook of FP4 codes, and per weight a 3-bit
+ * index, 2 low bits in the lo plane (4 per byte, element 4b+j at bits 2j of byte b) and the high
+ * bit in the hi plane (8 per byte, element 8c+j at bit j). The kernel takes 4 groups (128
+ * weights: 32 lo bytes, 16 hi bytes) per step: register j holds bits 2j of all 32 lo bytes, so
+ * byte 8g+b of it is element 32g+4b+j, and the activations are quantised in that order
+ * (cb3_quant_x). Every 4-byte lane then belongs to one group, the four registers' int16 partial
+ * sums add before the one madd, and a group's scale is applied once, to a pair of int32 lanes. */
+#define CB3_BLK 128
+#ifndef MOE_PARTS
+#define MOE_PARTS 4 /* NUMA nodes the arena's rows are split over (fp4_cpu_bind_rows) */
+#endif
+#define CB3_PF 4096 /* lo-plane prefetch distance in bytes */
+
+static void cb3_quant_x(const float *x, long K, int8_t *xq, float *xd) {
+    for (long g = 0; g < K / FP4_GROUP; ++g) {
+        const float *xg = x + g * FP4_GROUP;
+        float amax = 0.0f;
+        for (int j = 0; j < FP4_GROUP; ++j) amax = fmaxf(amax, fabsf(xg[j]));
+        const float d = amax / 127.0f, id = d > 0.0f ? 1.0f / d : 0.0f;
+        xd[2 * g] = xd[2 * g + 1] = d * 0.5f; /* one per int32 lane pair of the group */
+        int8_t *blk = xq + (g / 4) * CB3_BLK + (g % 4) * 8;
+        for (int j = 0; j < 4; ++j)
+            for (int b = 0; b < 8; ++b) blk[j * 32 + b] = (int8_t)lrintf(xg[4 * b + j] * id);
+    }
+}
+
+/* One expert matrix plane set. FP4: a = codes. CB3: a = lo, b = hi, cb. `ps` = 0 for the slot-major
+ * layout [slots, N, row]; otherwise the node-major one [MOE_PARTS, ps slots, N / MOE_PARTS, row]
+ * (one contiguous region per NUMA node, see fp4_cpu_bind_rows). */
+struct qmat { const uint8_t *a, *b, *cb, *s; long ps; };
+
+static inline long qrow_index(const struct qmat *m, long e, long N, long n) {
+    if (!m->ps) return e * N + n;
+    const long np = N / MOE_PARTS;
+    return ((n / np) * m->ps + e) * np + n % np;
+}
+
 /* One weight row against up to Q8_MB quantised activation rows (pointers into a row-major buffer).
  * The inner loop of fp4_gemm_q8, shared with the fused MoE below. */
 static inline void row_q8(const uint8_t *wp, const uint8_t *sp, long NG, const int8_t *const *xq,
@@ -321,18 +424,73 @@ static inline void row_q8(const uint8_t *wp, const uint8_t *sp, long NG, const i
     for (int i = 0; i < mb; ++i) out[i] = hsum256(acc[i]);
 }
 
+static inline void row_cb3(const uint8_t *lo, const uint8_t *hi, const uint8_t *cb, const uint8_t *sp,
+                           long NG, const int8_t *const *xq, const float *const *xd, int mb, float *out) {
+    int8_t l8[16] = {0};
+    for (int i = 0; i < 8; ++i) l8[i] = FP4_I8[cb[i] & 15];
+    const __m256i lut = _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)l8));
+    const __m256i m3 = _mm256_set1_epi8(3);
+    /* byte 8g+b of register j reads hi byte 4g+(b>>1), bit 4(b&1)+j */
+    const __m256i hi_idx = _mm256_setr_epi8(0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7,
+                                            8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13, 14, 14, 15, 15);
+    const __m256i bit0 = _mm256_set1_epi16(0x1001);
+    const __m256i four = _mm256_set1_epi8(4);
+    const __m256i ones = _mm256_set1_epi16(1);
+    __m256 acc[Q8_MB];
+    for (int i = 0; i < Q8_MB; ++i) acc[i] = _mm256_setzero_ps();
+    for (long g = 0; g < NG; g += 4) {
+        /* three planes per row are more streams than the L2 prefetcher follows at full rate */
+        _mm_prefetch((const char *)(lo + g * 8 + CB3_PF), _MM_HINT_T0);
+        _mm_prefetch((const char *)(hi + g * 4 + CB3_PF / 2), _MM_HINT_T0);
+        const __m256i lv = _mm256_loadu_si256((const __m256i *)(lo + g * 8));
+        const __m256i hs = _mm256_shuffle_epi8(
+            _mm256_broadcastsi128_si256(_mm_loadu_si128((const __m128i *)(hi + g * 4))), hi_idx);
+        __m256i w[4], aw[4];
+        for (int j = 0; j < 4; ++j) {
+            const __m256i bit = _mm256_slli_epi16(bit0, j);
+            const __m256i h4 = _mm256_and_si256(_mm256_cmpeq_epi8(_mm256_and_si256(hs, bit), bit), four);
+            const __m256i l2 = _mm256_and_si256(_mm256_srli_epi16(lv, 2 * j), m3);
+            w[j] = _mm256_shuffle_epi8(lut, _mm256_or_si256(l2, h4));
+            aw[j] = _mm256_sign_epi8(w[j], w[j]);
+        }
+        int32_t s4;
+        memcpy(&s4, sp + g, 4);
+        const __m128i s8 = _mm_cvtsi32_si128(s4);
+        const __m256 sc = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu8_epi32(_mm_unpacklo_epi8(s8, s8)), 23));
+        for (int i = 0; i < mb; ++i) {
+            const int8_t *xb = xq[i] + g * FP4_GROUP;
+            __m256i p = _mm256_maddubs_epi16(aw[0], _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)xb), w[0]));
+            for (int j = 1; j < 4; ++j)
+                p = _mm256_add_epi16(p, _mm256_maddubs_epi16(
+                    aw[j], _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *)(xb + 32 * j)), w[j])));
+            acc[i] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_madd_epi16(p, ones)),
+                                     _mm256_mul_ps(sc, _mm256_loadu_ps(xd[i] + 2 * g)), acc[i]);
+        }
+    }
+    for (int i = 0; i < mb; ++i) out[i] = hsum256(acc[i]);
+}
+
+/* Row n of matrix m (expert e, N rows of K) against mb activation rows. */
+static inline void qrow(int cb3, const struct qmat *m, long e, long N, long K, long n,
+                        const int8_t *const *xq, const float *const *xd, int mb, float *out) {
+    const long NG = K / FP4_GROUP, r = qrow_index(m, e, N, n);
+    if (cb3)
+        row_cb3(m->a + r * (K / 4), m->b + r * (K / 8), m->cb + r * 8, m->s + r * NG, NG, xq, xd, mb, out);
+    else
+        row_q8(m->a + r * (K / 2), m->s + r * NG, NG, xq, xd, mb, out);
+}
+
 /* A whole layer's RAM-tier experts in one call and one OpenMP region.
  *
  * pairs: slot[i], token[i], weight[i] for n_pairs (token, expert) routes, equal slots adjacent (a
  * token routed twice to one expert appears twice; h is linear in the weight). Arena tensors are
- * ExpertArenaCPU's: w1/w3 [slots, I, D/2], s1/s3 [slots, I, D/32], w2 [slots, D, I/2],
- * s2 [slots, D, I/32]. x [T, D] fp32 in, out [T, D] fp32 accumulated (+=). Per expert: gate/up
- * rows over the threads, SwiGLU and the int8 rows of h, then the down rows -- three barriers and
- * no thread start-up per matrix, which one ctypes call per matrix paid on every cold expert. */
-void fp4_moe_cpu_q8(const uint8_t *w1, const uint8_t *s1, const uint8_t *w3, const uint8_t *s3,
-                    const uint8_t *w2, const uint8_t *s2, const int64_t *slot, const int64_t *token,
-                    const float *weight, long n_pairs, const float *x, float *out, long T, long D,
-                    long I, float limit) {
+ * per slot [I, D] for gate/up and [D, I] for down, in either format. x [T, D] fp32 in, out [T, D]
+ * fp32 accumulated (+=). Per expert: gate/up rows over the threads, SwiGLU and the int8 rows of
+ * h, then the down rows -- three barriers and no thread start-up per matrix. */
+static void moe_cpu(int cb3, const struct qmat *m1, const struct qmat *m3, const struct qmat *m2,
+                    const int64_t *slot, const int64_t *token, const float *weight, long n_pairs,
+                    const float *x, float *out, long T, long D, long I, float limit) {
+    void (*quant)(const float *, long, int8_t *, float *) = cb3 ? cb3_quant_x : fp4_quant_x;
     const long NGD = D / FP4_GROUP, NGI = I / FP4_GROUP;
     long max_m = 1;
     for (long a = 0, b; a < n_pairs; a = b) {
@@ -340,33 +498,34 @@ void fp4_moe_cpu_q8(const uint8_t *w1, const uint8_t *s1, const uint8_t *w3, con
         if (b - a > max_m) max_m = b - a;
     }
     int8_t *xq = (int8_t *)malloc((size_t)(T * D));
-    float *xd = (float *)malloc(sizeof(float) * (size_t)(T * NGD));
+    float *xd = (float *)malloc(sizeof(float) * (size_t)(T * 2 * NGD));
     float *gu = (float *)malloc(sizeof(float) * (size_t)(max_m * 2 * I));
     float *hf = (float *)malloc(sizeof(float) * (size_t)(max_m * I));
     int8_t *hq = (int8_t *)malloc((size_t)(max_m * I));
-    float *hd = (float *)malloc(sizeof(float) * (size_t)(max_m * NGI));
+    float *hd = (float *)malloc(sizeof(float) * (size_t)(max_m * 2 * NGI));
     char *used = (char *)calloc((size_t)T, 1);
     for (long i = 0; i < n_pairs; ++i) used[token[i]] = 1;
     for (long t = 0; t < T; ++t)
-        if (used[t]) fp4_quant_x(x + t * D, D, xq + t * D, xd + t * NGD);
+        if (used[t]) quant(x + t * D, D, xq + t * D, xd + t * 2 * NGD);
 #ifdef _OPENMP
 #pragma omp parallel
 #endif
     {
+#ifdef _OPENMP
+        pin_self(omp_get_thread_num());
+#endif
         for (long a = 0, b; a < n_pairs; a = b) {
             for (b = a + 1; b < n_pairs && slot[b] == slot[a]; ++b) {}
             const long e = slot[a], m = b - a;
-            const uint8_t *e_w1 = w1 + e * I * (D / 2), *e_s1 = s1 + e * I * NGD;
-            const uint8_t *e_w3 = w3 + e * I * (D / 2), *e_s3 = s3 + e * I * NGD;
-            const uint8_t *e_w2 = w2 + e * D * (I / 2), *e_s2 = s2 + e * D * NGI;
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
             for (long r = 0; r < 2 * I; ++r) {
-                const int up = r >= I;
-                const long n = up ? r - I : r;
-                const uint8_t *wp = (up ? e_w3 : e_w1) + n * (D / 2);
-                const uint8_t *sp = (up ? e_s3 : e_s1) + n * NGD;
+                /* part q of the static split takes row quarter q of w1 and of w3, the rows
+                 * fp4_cpu_bind_rows puts on node q */
+                const long per = 2 * I / MOE_PARTS, q = r / per, o = r % per;
+                const int up = o >= per / 2;
+                const long n = q * (per / 2) + (up ? o - per / 2 : o);
                 for (long m0 = 0; m0 < m; m0 += Q8_MB) {
                     const int mb = (int)(m - m0 < Q8_MB ? m - m0 : Q8_MB);
                     const int8_t *xr[Q8_MB];
@@ -374,10 +533,10 @@ void fp4_moe_cpu_q8(const uint8_t *w1, const uint8_t *s1, const uint8_t *w3, con
                     float res[Q8_MB];
                     for (int i = 0; i < mb; ++i) {
                         xr[i] = xq + token[a + m0 + i] * D;
-                        dr[i] = xd + token[a + m0 + i] * NGD;
+                        dr[i] = xd + token[a + m0 + i] * 2 * NGD;
                     }
-                    row_q8(wp, sp, NGD, xr, dr, mb, res);
-                    for (int i = 0; i < mb; ++i) gu[(m0 + i) * 2 * I + r] = res[i];
+                    qrow(cb3, up ? m3 : m1, e, I, D, n, xr, dr, mb, res);
+                    for (int i = 0; i < mb; ++i) gu[(m0 + i) * 2 * I + up * I + n] = res[i];
                 }
             }
 #ifdef _OPENMP
@@ -395,13 +554,12 @@ void fp4_moe_cpu_q8(const uint8_t *w1, const uint8_t *s1, const uint8_t *w3, con
                     }
                     h[k] = gg / (1.0f + expf(-gg)) * uu * weight[a + i];
                 }
-                fp4_quant_x(h, I, hq + i * I, hd + i * NGI);
+                quant(h, I, hq + i * I, hd + i * 2 * NGI);
             }
 #ifdef _OPENMP
 #pragma omp for schedule(static)
 #endif
             for (long n = 0; n < D; ++n) {
-                const uint8_t *wp = e_w2 + n * (I / 2), *sp = e_s2 + n * NGI;
                 for (long m0 = 0; m0 < m; m0 += Q8_MB) {
                     const int mb = (int)(m - m0 < Q8_MB ? m - m0 : Q8_MB);
                     const int8_t *xr[Q8_MB];
@@ -409,15 +567,35 @@ void fp4_moe_cpu_q8(const uint8_t *w1, const uint8_t *s1, const uint8_t *w3, con
                     float res[Q8_MB];
                     for (int i = 0; i < mb; ++i) {
                         xr[i] = hq + (m0 + i) * I;
-                        dr[i] = hd + (m0 + i) * NGI;
+                        dr[i] = hd + (m0 + i) * 2 * NGI;
                     }
-                    row_q8(wp, sp, NGI, xr, dr, mb, res);
+                    qrow(cb3, m2, e, D, I, n, xr, dr, mb, res);
                     for (int i = 0; i < mb; ++i) out[token[a + m0 + i] * D + n] += res[i];
                 }
             }
         }
     }
     free(xq); free(xd); free(gu); free(hf); free(hq); free(hd); free(used);
+}
+
+/* The fused MoE over an FP4 arena: mats = w1, s1, w3, s3, w2, s2; `part_slots` as struct qmat's `ps`. */
+void fp4_moe_cpu_q8(const uint8_t *const *mats, long part_slots, const int64_t *slot, const int64_t *token,
+                          const float *weight, long n_pairs, const float *x, float *out, long T, long D,
+                          long I, float limit) {
+    const long ps = part_slots;
+    const struct qmat m1 = {mats[0], NULL, NULL, mats[1], ps}, m3 = {mats[2], NULL, NULL, mats[3], ps},
+                      m2 = {mats[4], NULL, NULL, mats[5], ps};
+    moe_cpu(0, &m1, &m3, &m2, slot, token, weight, n_pairs, x, out, T, D, I, limit);
+}
+
+/* The same over a CB3 arena: per matrix lo, hi, cb, s as tools/cb3_sm70.py's CB3Arena.fields(). */
+void fp4_moe_cpu_cb3(const uint8_t *const *mats, long part_slots, const int64_t *slot, const int64_t *token,
+                     const float *weight, long n_pairs, const float *x, float *out, long T, long D,
+                     long I, float limit) {
+    const long ps = part_slots;
+    const struct qmat m1 = {mats[0], mats[1], mats[2], mats[3], ps}, m3 = {mats[4], mats[5], mats[6], mats[7], ps},
+                      m2 = {mats[8], mats[9], mats[10], mats[11], ps};
+    moe_cpu(1, &m1, &m3, &m2, slot, token, weight, n_pairs, x, out, T, D, I, limit);
 }
 
 void fp4_gemv(const uint8_t *w, const uint8_t *s, const float *x, float *y, long N, long K) {

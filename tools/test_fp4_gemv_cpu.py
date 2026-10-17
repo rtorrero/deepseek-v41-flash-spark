@@ -139,7 +139,7 @@ def test_expert() -> None:
     clamped = (up_q.abs() >= 10.0).double().mean().item()
     check("int8 C path vs fp64 oracle", rel(y_q8, y64q) < 2e-2,
           f"rel {rel(y_q8, y64q):.2e}, {clamped:.1%} of up clamped")
-    check("arena pages interleaved over the NUMA nodes", arena.interleaved or C.numa_nodes() < 2,
+    check("arena pages spread over the NUMA nodes", arena.layout != "local" or C.numa_nodes() < 2,
           f"{C.numa_nodes()} nodes")
     check("C path vs torch path agree to fp32 reduction noise", rel(y_c, y64.double().float()) < 1e-4,
           f"rel {rel(y_c, y_t):.2e}")
@@ -241,6 +241,41 @@ def test_moe_q8() -> None:
     check("fused MoE vs per-expert int8 calls", e < 1e-5, f"rel {e:.2e}")
 
 
+def test_moe_cb3() -> None:
+    print("[8] the CB3 RAM-tier MoE computes what the FP4 one gives on the same experts re-quantized")
+    cache = C.kernels()
+    if not cache.has_moe_q8():
+        check("fused MoE kernel present", False, "AVX2 build only")
+        return
+    import numpy as np
+    import cb3_sm70 as C3
+    from engine.codebook_sim import CodebookSim
+
+    sim = CodebookSim(3, "cpu")
+    n_slots = 3
+    fp4 = C.ExpertArenaCPU(n_slots)
+    cb3 = C3.CB3Arena(n_slots, "cpu")
+    g = torch.Generator().manual_seed(22)
+    for s_ in range(n_slots):
+        w1, s1 = rand_expert(g, C.INTER, C.DIM)
+        w3, s3 = rand_expert(g, C.INTER, C.DIM)
+        w2, s2 = rand_expert(g, C.DIM, C.INTER)
+        cb3.load_fp4(s_, sim, w1, s1, w2, s2, w3, s3)
+        fp4.load_slot(s_, sim.requant_packed(w1, s1), s1, sim.requant_packed(w2, s2), s2,
+                      sim.requant_packed(w3, s3), s3)
+    T = 3
+    x = torch.randn(T, C.DIM, generator=g, dtype=torch.float32) * 2e-3
+    slots = np.array([0, 0, 2, 1, 1], dtype=np.int64)
+    toks = np.array([0, 2, 1, 0, 1], dtype=np.int64)
+    wts = np.array([0.5, 1.0, 0.25, 0.75, 1.5], dtype=np.float32)
+    ref = torch.zeros(T, C.DIM, dtype=torch.float32)
+    out = torch.zeros(T, C.DIM, dtype=torch.float32)
+    cache.moe_q8(fp4, slots, toks, wts, x, ref, 10.0)
+    cache.moe_cb3(cb3, slots, toks, wts, x, out, 10.0)
+    e = ((out - ref).norm() / ref.norm()).item()
+    check("CB3 kernel == FP4 kernel on the re-quantized experts", e < 1e-5, f"rel {e:.2e}")
+
+
 def test_shape_contract() -> None:
     print("[4] the shapes are the checkpoint's, not this module's opinion")
     try:
@@ -310,6 +345,7 @@ def main() -> int:
     test_expert()
     test_moe_ordering()
     test_moe_q8()
+    test_moe_cb3()
     test_threads()
     print(f"\n{time.perf_counter() - t0:.1f}s")
     if FAILS:

@@ -96,9 +96,15 @@ class CpuKernels:
             lib.fp4_gemm_q8_ref.restype = None
             lib.fp4_gemm_q8_ref.argtypes = lib.fp4_gemm_q8.argtypes
             if hasattr(lib, "fp4_moe_cpu_q8"):  # AVX2 builds only
-                lib.fp4_moe_cpu_q8.restype = None
-                lib.fp4_moe_cpu_q8.argtypes = ([ctypes.c_void_p] * 9 + [ctypes.c_long] + [ctypes.c_void_p] * 2
-                                               + [ctypes.c_long] * 3 + [ctypes.c_float])
+                for fn in (lib.fp4_moe_cpu_cb3, lib.fp4_moe_cpu_q8):
+                    fn.restype = None
+                    fn.argtypes = ([ctypes.c_void_p, ctypes.c_long] + [ctypes.c_void_p] * 3 + [ctypes.c_long]
+                                   + [ctypes.c_void_p] * 2 + [ctypes.c_long] * 3 + [ctypes.c_float])
+            lib.fp4_cpu_set_pinning.restype = None
+            lib.fp4_cpu_set_pinning.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_int]
+            lib.fp4_cpu_bind_rows.restype = ctypes.c_int
+            lib.fp4_cpu_bind_rows.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_long, ctypes.c_long,
+                                              ctypes.c_int, ctypes.c_int]
             lib.fp4_cpu_interleave.restype = ctypes.c_int
             lib.fp4_cpu_interleave.argtypes = [ctypes.c_void_p, ctypes.c_long, ctypes.c_ulong]
             lib.fp4_swiglu.restype = None
@@ -131,6 +137,20 @@ class CpuKernels:
         self.lib.fp4_cpu_set_threads(int(n))
         return self.max_threads()
 
+    def pin_threads(self, n: int) -> bool:
+        """Pin kernel thread t to the t-th physical core in (NUMA node, core) order, all its SMT
+        siblings allowed, so a node-major arena's rows are read by threads of their own node."""
+        cores = core_siblings()
+        if self.lib is None or n > len(cores):
+            return False
+        per = max(len(c) for c in cores)
+        flat = []
+        for c in cores[:n]:
+            flat += c + [c[0]] * (per - len(c))
+        arr = (ctypes.c_int * len(flat))(*flat)
+        self.lib.fp4_cpu_set_pinning(arr, n, per)
+        return True
+
     def max_threads(self) -> int:
         return self.lib.fp4_cpu_max_threads() if self.lib is not None else 0
 
@@ -157,11 +177,18 @@ class CpuKernels:
         """A layer's RAM-tier routes in one call: out[t] += expert(slot)(x[t]) * w for every
         (slot, token, w), equal slots adjacent. slots/tokens int64 and weights float32 numpy arrays,
         x and out fp32 [T, DIM] contiguous."""
-        n = len(slots)
-        self.lib.fp4_moe_cpu_q8(arena.w1.data_ptr(), arena.s1.data_ptr(), arena.w3.data_ptr(),
-                                arena.s3.data_ptr(), arena.w2.data_ptr(), arena.s2.data_ptr(),
-                                slots.ctypes.data, tokens.ctypes.data, weights.ctypes.data, n,
-                                x.data_ptr(), out.data_ptr(), x.shape[0], DIM, INTER, float(limit))
+        mats = (ctypes.c_void_p * 6)(*[t.data_ptr() for t in (arena.w1, arena.s1, arena.w3, arena.s3,
+                                                                 arena.w2, arena.s2)])
+        self.lib.fp4_moe_cpu_q8(mats, arena.part_slots, slots.ctypes.data, tokens.ctypes.data,
+                                weights.ctypes.data, len(slots), x.data_ptr(), out.data_ptr(), x.shape[0],
+                                DIM, INTER, float(limit))
+
+    def moe_cb3(self, arena, slots, tokens, weights, x: torch.Tensor, out: torch.Tensor, limit: float) -> None:
+        """`moe_q8` over a host CB3Arena (tools/cb3_sm70.py)."""
+        mats = (ctypes.c_void_p * 12)(*[t.data_ptr() for t in arena.fields()])
+        self.lib.fp4_moe_cpu_cb3(mats, arena.part_slots, slots.ctypes.data, tokens.ctypes.data,
+                                 weights.ctypes.data, len(slots), x.data_ptr(), out.data_ptr(), x.shape[0],
+                                 DIM, INTER, float(limit))
 
     def interleave(self, t: torch.Tensor) -> bool:
         """Spread `t`'s pages over every NUMA node. Must run before the first write; True on success."""
@@ -187,6 +214,24 @@ def numa_nodes() -> int:
         return sum(d.startswith("node") and d[4:].isdigit() for d in os.listdir("/sys/devices/system/node"))
     except OSError:
         return 1
+
+
+def core_siblings() -> list[list[int]]:
+    """The CPUs of each physical core this process may use, cores sorted by (NUMA node, core id)."""
+    cores: dict[tuple[int, str, str], list[int]] = {}
+    for cpu in sorted(os.sched_getaffinity(0)):
+        base = f"/sys/devices/system/cpu/cpu{cpu}"
+        try:
+            node = next(int(d[4:]) for d in os.listdir(base) if d.startswith("node") and d[4:].isdigit())
+        except (OSError, StopIteration):
+            node = 0
+        try:
+            with open(f"{base}/topology/physical_package_id") as f1, open(f"{base}/topology/core_id") as f2:
+                key = (node, f1.read().strip(), f2.read().strip())
+        except OSError:
+            key = (node, "0", str(cpu))
+        cores.setdefault(key, []).append(cpu)
+    return [cores[k] for k in sorted(cores, key=lambda k: (k[0], k[1], int(k[2]) if k[2].isdigit() else 0))]
 
 
 def physical_cores() -> int:
@@ -217,8 +262,12 @@ def kernels(threads: int | None = None) -> CpuKernels:
         n = threads if threads is not None else int(os.environ.get("DSV41_CPU_THREADS", 0) or 0)
         if _KERNELS.available():
             _KERNELS.set_threads(n or physical_cores())
+            if node_major():
+                _KERNELS.pin_threads(_KERNELS.max_threads())
     elif threads is not None and _KERNELS.available():
         _KERNELS.set_threads(threads)
+        if node_major():
+            _KERNELS.pin_threads(threads)
     return _KERNELS
 
 
@@ -236,6 +285,44 @@ def fp4_gemv_torch(w: torch.Tensor, s: torch.Tensor, x: torch.Tensor,
 
 
 # --------------------------------------------------------------------------- arena
+MOE_PARTS = 4  # fp4_cpu.c's MOE_PARTS
+
+
+def node_major() -> bool:
+    """Whether host arenas use the node-major layout: on a 4-node box (EPYC NPS4, one memory channel
+    per node) with the kernel threads pinned to cores in node order (CpuKernels.pin_threads), each
+    thread then streams its own channel: 60-63 GB/s against 40-46 for interleaved pages.
+    DSV41_NODE_MAJOR=0 turns it off."""
+    return numa_nodes() == MOE_PARTS and os.environ.get("DSV41_NODE_MAJOR", "1") != "0"
+
+
+def host_rows(slots: int, n: int, row_bytes: int, interleave: bool = True,
+              pin_memory: bool = False) -> torch.Tensor:
+    """A host uint8 [slots, n, row_bytes] arena field, as fp4_cpu.c's kernels expect it.
+
+    Node-major: physically [MOE_PARTS, slots, n / MOE_PARTS, row_bytes], part k bound to node k, and
+    returned as the [slots, MOE_PARTS, n / MOE_PARTS, row_bytes] view (one region per node, so
+    transparent hugepages do not straddle two nodes); `t[slot]` is then [MOE_PARTS, n/P, row_bytes]
+    and takes a [n, row_bytes] source through `.view`. Otherwise slot-major, its pages interleaved."""
+    k = kernels()
+    if node_major() and not pin_memory and k.available() and n % MOE_PARTS == 0:
+        base = torch.empty((MOE_PARTS, slots, n // MOE_PARTS, row_bytes), dtype=torch.uint8)
+        part = slots * (n // MOE_PARTS) * row_bytes
+        # mbind is refused under a default container seccomp profile: interleaved pages then
+        if not base.numel() or k.lib.fp4_cpu_bind_rows(base.data_ptr(), 1, MOE_PARTS, part, 0, MOE_PARTS) == 0:
+            return base.permute(1, 0, 2, 3)
+        del base
+    t = torch.empty((slots, n, row_bytes), dtype=torch.uint8, pin_memory=pin_memory)
+    if interleave and not pin_memory and k.available() and t.numel():
+        k.interleave(t)
+    return t
+
+
+def part_slots(t: torch.Tensor) -> int:
+    """fp4_cpu.c's `part_slots` for a `host_rows` field: 0 = slot-major."""
+    return t.shape[0] if t.dim() == 4 else 0
+
+
 class ExpertArenaCPU:
     """RAM-resident slots of packed FP4 expert weights, shaped like
     `tools/fp4_moe.ExpertArena` so `engine/experts.py::ExpertStore` can fill it unchanged.
@@ -249,17 +336,19 @@ class ExpertArenaCPU:
     def __init__(self, slots: int, pin_memory: bool = False, interleave: bool = True):
         self.slots = slots
         self.pin_memory = pin_memory
-        kw = dict(dtype=torch.uint8, pin_memory=pin_memory)
-        self.w1 = torch.empty((slots, INTER, KB1), **kw)
-        self.s1 = torch.empty((slots, INTER, SG1), **kw)
-        self.w3 = torch.empty((slots, INTER, KB1), **kw)
-        self.s3 = torch.empty((slots, INTER, SG1), **kw)
-        self.w2 = torch.empty((slots, DIM, KB2), **kw)
-        self.s2 = torch.empty((slots, DIM, SG2), **kw)
-        # Pinned pages are already placed by the allocator, so only pageable arenas interleave.
-        self.interleaved = (interleave and not pin_memory and kernels().available()
-                            and all(kernels().interleave(t) for t in (self.w1, self.s1, self.w3,
-                                                                     self.s3, self.w2, self.s2)))
+        kw = dict(interleave=interleave, pin_memory=pin_memory)
+        self.w1 = host_rows(slots, INTER, KB1, **kw)
+        self.s1 = host_rows(slots, INTER, SG1, **kw)
+        self.w3 = host_rows(slots, INTER, KB1, **kw)
+        self.s3 = host_rows(slots, INTER, SG1, **kw)
+        self.w2 = host_rows(slots, DIM, KB2, **kw)
+        self.s2 = host_rows(slots, DIM, SG2, **kw)
+        self.part_slots = part_slots(self.w1)
+        self.interleaved = interleave and not pin_memory and kernels().available() and not self.part_slots
+
+    @property
+    def layout(self) -> str:
+        return "node-major" if self.part_slots else ("interleaved" if self.interleaved else "local")
 
     @property
     def bytes_per_slot(self) -> int:
@@ -270,29 +359,33 @@ class ExpertArenaCPU:
         return self.slots * self.bytes_per_slot
 
     @staticmethod
-    def _u8(t: torch.Tensor, shape: tuple[int, int]) -> torch.Tensor:
+    def _u8(t: torch.Tensor, shape: tuple[int, int], dst: torch.Tensor) -> torch.Tensor:
         t = t.view(torch.uint8)
         if tuple(t.shape) != shape:
             raise ValueError(f"expected shape {shape}, got {tuple(t.shape)}")
-        return t.contiguous()
+        return t.contiguous().view(dst.shape)
 
     def load_slot(self, slot: int, w1, s1, w2, s2, w3, s3, non_blocking: bool = False, **kw) -> None:
         """Same signature as the CUDA arena's loader, including the argument order the store uses.
         `non_blocking` and `**kw` are accepted and ignored: there is no stream and no codebook
         packer on this side, and refusing them would break the drop-in."""
         del non_blocking, kw
-        self.w1[slot].copy_(self._u8(w1, (INTER, KB1)))
-        self.s1[slot].copy_(self._u8(s1, (INTER, SG1)))
-        self.w3[slot].copy_(self._u8(w3, (INTER, KB1)))
-        self.s3[slot].copy_(self._u8(s3, (INTER, SG1)))
-        self.w2[slot].copy_(self._u8(w2, (DIM, KB2)))
-        self.s2[slot].copy_(self._u8(s2, (DIM, SG2)))
+        for name, src, shape in (("w1", w1, (INTER, KB1)), ("s1", s1, (INTER, SG1)), ("w3", w3, (INTER, KB1)),
+                                 ("s3", s3, (INTER, SG1)), ("w2", w2, (DIM, KB2)), ("s2", s2, (DIM, SG2))):
+            dst = getattr(self, name)[slot]
+            dst.copy_(self._u8(src, shape, dst))
+
+    def matrix(self, name: str, slot: int) -> torch.Tensor:
+        """Field `name` of `slot` as the checkpoint's 2-D [N, K/2] or [N, K/32] (a copy when node-major)."""
+        t = getattr(self, name)[slot]
+        return t.reshape(-1, t.shape[-1])
 
     def dequant_slot(self, slot: int):
         """(w1, w2, w3) as fp32 [N, K] -- for tests and for the M>1 path."""
-        return (D.dequant_fp4(self.w1[slot], self.s1[slot], dtype=torch.float32),
-                D.dequant_fp4(self.w2[slot], self.s2[slot], dtype=torch.float32),
-                D.dequant_fp4(self.w3[slot], self.s3[slot], dtype=torch.float32))
+        m = self.matrix
+        return (D.dequant_fp4(m("w1", slot), m("s1", slot), dtype=torch.float32),
+                D.dequant_fp4(m("w2", slot), m("s2", slot), dtype=torch.float32),
+                D.dequant_fp4(m("w3", slot), m("s3", slot), dtype=torch.float32))
 
 
 # --------------------------------------------------------------------------- one expert
@@ -363,8 +456,9 @@ def expert_forward_slot(x: torch.Tensor, slot: int, arena: ExpertArenaCPU,
     buffers where they are. This is the call the RAM tier makes."""
     if cache is None:
         cache = kernels()
-    return expert_forward(x, cache, arena.w1[slot], arena.s1[slot], arena.w2[slot], arena.s2[slot],
-                          arena.w3[slot], arena.s3[slot], swiglu_limit, weights, out_dtype)
+    m = arena.matrix
+    return expert_forward(x, cache, m("w1", slot), m("s1", slot), m("w2", slot), m("s2", slot),
+                          m("w3", slot), m("s3", slot), swiglu_limit, weights, out_dtype)
 
 
 # --------------------------------------------------------------------------- the batch
@@ -400,8 +494,9 @@ def moe_forward_cpu(x: torch.Tensor, slots: torch.Tensor, weights: torch.Tensor,
             ys = expert_forward_slot(xs, int(s), arena, swiglu_limit, wsum[uniq],
                                      out_dtype=torch.float32, cache=cache)
         else:
-            ys = expert_forward(xs, cache, arena.w1[s], arena.s1[s], arena.w2[s], arena.s2[s],
-                                arena.w3[s], arena.s3[s], swiglu_limit, wsum[uniq],
+            m = arena.matrix
+            ys = expert_forward(xs, cache, m("w1", s), m("s1", s), m("w2", s), m("s2", s),
+                                m("w3", s), m("s3", s), swiglu_limit, wsum[uniq],
                                 out_dtype=torch.float32)
         y.index_add_(0, uniq, ys.to(torch.float32))
     return y.to(out_dtype)
