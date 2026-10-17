@@ -296,9 +296,7 @@ class SM70Decoder:
         d = self.layer_dev[L]
         st = self.st[d]
         slots = self.tier.lut[L][st["route_idx"]]
-        hot = S.moe_forward_sm70_cuda(
-            st["y"], slots, st["route_w"], self.tier.arena[d], a.swiglu_limit
-        )
+        hot = self.tier._gpu_moe(st["y"], slots, st["route_w"], d, a.swiglu_limit)
         st["moe"].copy_(
             hot.float() + R.expert_ffn(st["y"], w.sh_w1, w.sh_w2, w.sh_w3, a.swiglu_limit).float()
         )

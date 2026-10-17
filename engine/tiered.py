@@ -27,6 +27,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "tools"))
 
 import fp4_expert_cpu as C  # noqa: E402
+import cb3_sm70 as C3  # noqa: E402
 import fp4_moe_sm70 as S  # noqa: E402
 from engine import experts as EX  # noqa: E402
 from engine import moe_fallback as K  # noqa: E402
@@ -34,6 +35,51 @@ from engine import moe_fallback as K  # noqa: E402
 N_EXPERTS = 384
 ARENA_FIELDS = ("w1", "s1", "w3", "s3", "w2", "s2")
 PACK_CHUNK = 256 << 20
+
+
+def _fields(arena) -> list[torch.Tensor]:
+    """The tensors a pack holds, in order: a CB3 arena names its own, an FP4 one has ARENA_FIELDS."""
+    if hasattr(arena, "fields"):
+        return arena.fields()
+    return [getattr(arena, name) for name in ARENA_FIELDS]
+
+
+# bytes of one expert in each FP4 pack field, ARENA_FIELDS order
+_FP4_FIELD_BYTES = {
+    "w1": EX.W13_SHAPE[0] * EX.W13_SHAPE[1], "s1": EX.S13_SHAPE[0] * EX.S13_SHAPE[1],
+    "w3": EX.W13_SHAPE[0] * EX.W13_SHAPE[1], "s3": EX.S13_SHAPE[0] * EX.S13_SHAPE[1],
+    "w2": EX.W2_SHAPE[0] * EX.W2_SHAPE[1], "s2": EX.S2_SHAPE[0] * EX.S2_SHAPE[1],
+}
+
+
+class PackReader:
+    """One expert at a time out of an FP4 pack written by `save_pack` (memory-mapped), for building
+    other tiers from the packs instead of the shards."""
+
+    def __init__(self, path: str):
+        meta = _pack_meta(path)
+        if meta is None or not os.path.exists(path):
+            raise FileNotFoundError(path)
+        self.index = {tuple(k): i for i, k in enumerate(meta["keys"])}
+        n = len(self.index)
+        self.mm = np.memmap(path, dtype=np.uint8, mode="r")
+        self.base, off = {}, 0
+        for name in ARENA_FIELDS:
+            self.base[name] = off
+            off += n * _FP4_FIELD_BYTES[name]
+        assert off == self.mm.size, (path, off, self.mm.size)
+
+    def __contains__(self, key) -> bool:
+        return tuple(key) in self.index
+
+    def field(self, key, name: str) -> np.ndarray:
+        size = _FP4_FIELD_BYTES[name]
+        o = self.base[name] + self.index[tuple(key)] * size
+        return self.mm[o : o + size]
+
+    def expert(self, key) -> list[torch.Tensor]:
+        """(w1, s1, w2, s2, w3, s3) as host uint8 tensors, the ExpertStore order."""
+        return [torch.from_numpy(np.array(self.field(key, n))) for n in ("w1", "s1", "w2", "s2", "w3", "s3")]
 
 
 def _pack_meta(path: str) -> dict | None:
@@ -57,7 +103,7 @@ def save_pack(path: str, arena, keys: list) -> None:
     for stale in (path, path + ".json", tmp):
         if os.path.exists(stale):
             os.remove(stale)
-    need = sum(getattr(arena, name).numel() for name in ARENA_FIELDS)
+    need = sum(t.numel() for t in _fields(arena))
     free = shutil.disk_usage(os.path.dirname(os.path.abspath(path))).free
     if free < need + (10 << 30):
         print(
@@ -66,8 +112,8 @@ def save_pack(path: str, arena, keys: list) -> None:
         )
         return
     with open(tmp, "wb") as f:
-        for name in ARENA_FIELDS:
-            t = getattr(arena, name).view(-1)
+        for field in _fields(arena):
+            t = field.view(-1)
             for o in range(0, t.numel(), PACK_CHUNK):
                 f.write(t[o : o + PACK_CHUNK].cpu().numpy().tobytes())
     os.replace(tmp, path)
@@ -81,8 +127,8 @@ def load_pack(path: str, arena, keys: list) -> bool:
         return False
     stage = torch.empty(PACK_CHUNK, dtype=torch.uint8, pin_memory=True)
     with open(path, "rb", buffering=0) as f:
-        for name in ARENA_FIELDS:
-            t = getattr(arena, name).view(-1)
+        for field in _fields(arena):
+            t = field.view(-1)
             n = t.numel()
             for o in range(0, n, PACK_CHUNK):
                 m = min(PACK_CHUNK, n - o)
@@ -91,7 +137,7 @@ def load_pack(path: str, arena, keys: list) -> bool:
                     t[o : o + m].copy_(stage[:m])
                 else:
                     got = f.readinto(memoryview(t[o : o + m].numpy()))
-                assert got == m, (path, name, o, got, m)
+                assert got == m, (path, o, got, m)
     return True
 
 
@@ -120,10 +166,18 @@ class TieredExperts:
         log=print,
         hot_pack_dir: str | None = None,
         cold_pack: str | None = None,
+        hot_format: str = "fp4",
     ):
         """`hot_pack_dir` / `cold_pack`: where to read the tiers' packs from, or write them to after a
         load from the shards. A pack only matches the exact expert placement it was written for.
+
+        hot_format "cb3": the GPU tier holds the hot experts in the 3-bit CB3 format (tools/cb3_sm70.py),
+        ~30 % more of them in the same memory; built from the FP4 packs (or the shards), packed as
+        hot-cb3-<device>.pack, and the cold tier then reads its experts out of the FP4 cold pack
+        without rewriting it. The FP4 packs are never modified in this mode.
         """
+        assert hot_format in ("fp4", "cb3"), hot_format
+        self.hot_format = hot_format
         self.store = store
         self.layer_dev = [str(torch.device(d)) for d in layer_dev]
         self.n_layers = len(layer_dev)
@@ -136,7 +190,8 @@ class TieredExperts:
         self.arena: dict[str, K.ExpertArena] = {}
         gpu_slot: dict[tuple[int, int], int] = {}
         for dev, keys in hot_keys.items():
-            self.arena[dev] = K.ExpertArena(max(1, len(keys)), dev)
+            arena_cls = C3.CB3Arena if hot_format == "cb3" else K.ExpertArena
+            self.arena[dev] = arena_cls(max(1, len(keys)), dev)
             for i, k in enumerate(keys):
                 gpu_slot[k] = i
         self.gpu_slot = gpu_slot
@@ -159,30 +214,48 @@ class TieredExperts:
         self.kernels = C.kernels()
         self.pool = ThreadPoolExecutor(io_threads, thread_name_prefix="tier-load")
 
+        # FP4 packs that can serve single experts: the build source of a CB3 tier and of a cold tier
+        # whose expert set is a subset of an existing pack's
+        self.readers = []
+        for path in ([os.path.join(hot_pack_dir, f"hot-{d.replace(':', '')}.pack") for d in hot_keys]
+                     if hot_pack_dir else []) + ([cold_pack] if cold_pack else []):
+            try:
+                self.readers.append(PackReader(path))
+            except (FileNotFoundError, AssertionError):
+                pass
+
         t0 = time.time()
         packed = 0
+        prefix = "hot-cb3-" if hot_format == "cb3" else "hot-"
         for dev, keys in hot_keys.items():
             path = (
-                os.path.join(hot_pack_dir, f"hot-{dev.replace(':', '')}.pack")
+                os.path.join(hot_pack_dir, f"{prefix}{dev.replace(':', '')}.pack")
                 if hot_pack_dir
                 else None
             )
             if path and load_pack(path, self.arena[dev], keys):
                 packed += 1
                 continue
-            list(self.pool.map(lambda k: self._load_gpu(k, gpu_slot[k]), keys))
+            if hot_format == "cb3":
+                self._build_cb3(dev, keys)
+            else:
+                list(self.pool.map(lambda k: self._load_gpu(k, gpu_slot[k]), keys))
             if path:
                 os.makedirs(hot_pack_dir, exist_ok=True)
                 save_pack(path, self.arena[dev], keys)
+        hot_bytes = C3.CB3_BYTES if hot_format == "cb3" else EX.EXPERT_BYTES
         log(
-            f"tier: {len(gpu_slot)} hot experts on {len(self.arena)} GPUs "
-            f"({len(gpu_slot) * EX.EXPERT_BYTES / 1e9:.1f} GB, {packed} from packs) in {time.time() - t0:.0f}s"
+            f"tier: {len(gpu_slot)} hot experts ({hot_format}) on {len(self.arena)} GPUs "
+            f"({len(gpu_slot) * hot_bytes / 1e9:.1f} GB, {packed} from packs) in {time.time() - t0:.0f}s"
         )
         if not lazy_cold:
             t0 = time.time()
             if cold_pack and load_pack(cold_pack, self.cpu_arena, cold):
                 self.cpu_loaded[:] = True
                 src = "pack"
+            elif all(any(k in r for r in self.readers) for k in cold):
+                self._cold_from_readers(cold)
+                src = "FP4 packs, by expert"
             else:
                 list(self.pool.map(lambda k: self._load_cpu(*k), cold))
                 src = "shards"
@@ -229,6 +302,49 @@ class TieredExperts:
         return done
 
     # ------------------------------------------------------------------ loading
+    def _fp4_expert(self, key) -> list[torch.Tensor]:
+        for r in self.readers:
+            if key in r:
+                return r.expert(key)
+        return self.store.read_expert(key[0], key[1])
+
+    @torch.no_grad()
+    def _build_cb3(self, dev: str, keys: list) -> None:
+        from engine.codebook_sim import CodebookSim
+
+        sim = CodebookSim(3, dev)
+        arena = self.arena[dev]
+        t0 = time.time()
+        for i, k in enumerate(keys):
+            v = self._fp4_expert(k)
+            arena.load_fp4(self.gpu_slot[k], sim, v[0].view(*EX.W13_SHAPE), v[1].view(*EX.S13_SHAPE),
+                           v[2].view(*EX.W2_SHAPE), v[3].view(*EX.S2_SHAPE), v[4].view(*EX.W13_SHAPE),
+                           v[5].view(*EX.S13_SHAPE))
+            if i % 500 == 499:
+                self.log(f"tier: {dev} cb3 {i + 1}/{len(keys)} ({time.time() - t0:.0f}s)")
+        torch.cuda.synchronize(dev)
+
+    def _cold_from_readers(self, cold: list) -> None:
+        """Fill the RAM tier field by field from the FP4 packs: each field is a near-sequential
+        pass over a pack whose keys are in the same (layer, expert) order."""
+        for name in ARENA_FIELDS:
+            dst = getattr(self.cpu_arena, name)
+            for i, k in enumerate(cold):
+                r = next(r for r in self.readers if k in r)
+                dst[i].view(-1).numpy()[:] = r.field(k, name)
+        self.cpu_loaded[:] = True
+
+    def _gpu_moe(self, y, slots, weights, dev, limit):
+        arena = self.arena[dev]
+        if slots.numel() <= S.CUDA_MAX_PAIRS:
+            y16 = y.to(torch.float16).contiguous()
+            if self.hot_format == "cb3":
+                return C3.moe_forward_sm70_cb3(y16, slots, weights, arena, limit)
+            return S.moe_forward_sm70_cuda(y16, slots, weights, arena, limit)
+        if self.hot_format == "cb3":
+            return C3.moe_forward_cb3_prefill(y, slots, weights, arena, limit)
+        return K.moe_forward(y, slots, weights, arena, limit)
+
     def _load_gpu(self, key: tuple[int, int], slot: int) -> None:
         dev = self.layer_dev[key[0]]
         arena = self.arena[dev]
@@ -288,13 +404,7 @@ class TieredExperts:
             copied = torch.cuda.Event()
             copied.record(side)
 
-        slots = self.lut[L][indices]
-        if n <= S.CUDA_MAX_PAIRS:
-            gpu = S.moe_forward_sm70_cuda(
-                y.to(torch.float16).contiguous(), slots, weights, self.arena[dev], limit
-            )
-        else:
-            gpu = K.moe_forward(y, slots, weights, self.arena[dev], limit)
+        gpu = self._gpu_moe(y, self.lut[L][indices], weights, dev, limit)
 
         t0 = time.perf_counter()
         copied.synchronize()

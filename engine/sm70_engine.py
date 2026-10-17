@@ -30,6 +30,7 @@ from engine.model import Caches  # noqa: E402
 from engine.model import Model  # noqa: E402
 from engine.model import Weights  # noqa: E402
 from engine.sm70_decode import SM70Decoder  # noqa: E402
+import cb3_sm70 as C3  # noqa: E402
 from engine.tiered import TieredExperts  # noqa: E402
 from engine.tiered import rank_hot  # noqa: E402
 
@@ -38,6 +39,22 @@ TRACE = os.path.join(HERE, "..", "results", "trace-union", "stats", "coverage.js
 
 def log(*a):
     print(time.strftime("%H:%M:%S"), *a, flush=True)
+
+
+def _pack_per_layer(pack_dir, hot_format, dev, layers):
+    """Experts per layer of the hot pack already written for `dev`, if it is uniform over `layers`."""
+    if not pack_dir:
+        return None
+    prefix = "hot-cb3-" if hot_format == "cb3" else "hot-"
+    try:
+        keys = json.load(open(os.path.join(pack_dir, f"{prefix}{dev.replace(':', '')}.pack.json")))["keys"]
+    except (OSError, ValueError, KeyError):
+        return None
+    counts = {L: 0 for L in layers}
+    for L, _ in keys:
+        counts[L] = counts.get(L, 0) + 1
+    values = {counts[L] for L in layers}
+    return values.pop() if len(values) == 1 and set(counts) == set(layers) else None
 
 
 class _ReadOnlyArena:
@@ -59,6 +76,7 @@ class SM70Engine:
         hot_pack_dir: str | None = None,
         cold_pack: str | None = None,
         spec: bool = False,
+        hot_format: str = "fp4",
     ):
         """spec: load the DSpark drafter (its 3 x 128 experts on the last GPU, ~8 GB that the hot
         tier there gives up) so generate(decode="spec") can draft and verify blocks of 6."""
@@ -96,14 +114,17 @@ class SM70Engine:
                             v[5].view(*EX.S13_SHAPE))
             log(f"DSpark drafter resident on {last} in {time.time() - t0:.0f}s")
 
+        expert_bytes = C3.CB3_BYTES if hot_format == "cb3" else EX.EXPERT_BYTES
         if hot_per_layer is None:
             per_layer = []
             for dev in devices:
                 layers = [L for L in range(n) if self.layer_dev[L] == dev]
                 free = torch.cuda.mem_get_info(dev)[0] - gpu_reserve_gb * 1e9
-                per_layer += [max(0, min(384, int(free // EX.EXPERT_BYTES) // len(layers)))] * len(
-                    layers
-                )
+                fit = max(0, min(384, int(free // expert_bytes) // len(layers)))
+                # an existing pack's placement is kept if it still fits, so a start with a few MB
+                # more or less free memory does not rebuild a 30 GB pack for one expert per layer
+                prev = _pack_per_layer(hot_pack_dir, hot_format, dev, layers)
+                per_layer += [prev if prev is not None and fit - 2 <= prev <= fit else fit] * len(layers)
         else:
             per_layer = [hot_per_layer] * n
         log(f"hot experts per layer: {sorted(set(per_layer))} ({sum(per_layer)} of {n * 384})")
@@ -118,6 +139,7 @@ class SM70Engine:
             max_tokens=prefill_chunk,
             hot_pack_dir=hot_pack_dir,
             cold_pack=cold_pack,
+            hot_format=hot_format,
         )
         self.model = Model(self.W, store, self.caches, moe_fn=None)
         self.model.tier = self.tier
@@ -287,6 +309,8 @@ def main() -> int:
                          "VRAM in that format: teacher-forced agreement, KL, and free generation")
     ap.add_argument("--decode", default="graphs", choices=("graphs", "steps", "model", "spec"))
     ap.add_argument("--spec", action="store_true", help="load the DSpark drafter (needed for --decode spec)")
+    ap.add_argument("--hot-format", default="fp4", choices=("fp4", "cb3"),
+                    help="GPU tier format: fp4 (the checkpoint's) or cb3 (3-bit, ~30%% more hot experts, lossy)")
     ap.add_argument("--compare", help="comma-separated decode modes to run on each prompt, compared against the first")
     ap.add_argument(
         "--prompts-file", help="one prompt per line (\\n for newlines), run after --prompt"
@@ -304,6 +328,7 @@ def main() -> int:
         hot_per_layer=args.hot_per_layer,
         lazy_cold=args.lazy_cold,
         hot_pack_dir=args.hot_pack_dir,
+        hot_format=args.hot_format,
         cold_pack=args.cold_pack,
         spec=args.spec or args.decode == "spec" or "spec" in (args.compare or ""),
     )
