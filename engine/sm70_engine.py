@@ -57,6 +57,17 @@ def _pack_per_layer(pack_dir, hot_format, dev, layers):
     return values.pop() if len(values) == 1 and set(counts) == set(layers) else None
 
 
+def memory_report(devices) -> str:
+    """GPU memory in use per device and this process's resident / page-locked host memory."""
+    gpus = []
+    for d in dict.fromkeys(devices):
+        free, total = torch.cuda.mem_get_info(d)
+        gpus.append(f"{d} {(total - free) / 2**30:.1f}/{total / 2**30:.1f} GiB")
+    status = dict(ln.split(":", 1) for ln in open("/proc/self/status") if ":" in ln)
+    rss, lck = (int(status[k].split()[0]) / 2**20 for k in ("VmRSS", "VmLck"))
+    return f"GPU {', '.join(gpus)}; host RSS {rss:.1f} GiB, page-locked {lck:.1f} GiB"
+
+
 class _ReadOnlyArena:
     """ExpertStore wants an arena; the tiered engine only uses its reader."""
 
@@ -77,9 +88,13 @@ class SM70Engine:
         cold_pack: str | None = None,
         spec: bool = False,
         hot_format: str = "fp4",
+        cold_format: str = "fp4",
+        expert_cache: float = 0.0,
     ):
         """spec: load the DSpark drafter (its 3 x 128 experts on the last GPU, ~8 GB that the hot
-        tier there gives up) so generate(decode="spec") can draft and verify blocks of 6."""
+        tier there gives up) so generate(decode="spec") can draft and verify blocks of 6.
+        expert_cache: fraction of each layer's GPU expert slots used as a cache of the RAM tier
+        (engine/expert_cache.py; CB3 in both tiers)."""
         self.model_dir = model_dir
         self.spec = spec
         self.prefill_chunk = prefill_chunk
@@ -130,6 +145,7 @@ class SM70Engine:
         log(f"hot experts per layer: {sorted(set(per_layer))} ({sum(per_layer)} of {n * 384})")
         self.per_layer = per_layer
         hot = rank_hot(TRACE, n, per_layer)
+        static = rank_hot(TRACE, n, [int(c * (1 - expert_cache)) for c in per_layer]) if expert_cache else None
         self.tier = TieredExperts(
             store,
             self.layer_dev,
@@ -140,6 +156,8 @@ class SM70Engine:
             hot_pack_dir=hot_pack_dir,
             cold_pack=cold_pack,
             hot_format=hot_format,
+            cold_format=cold_format,
+            static=static,
         )
         self.model = Model(self.W, store, self.caches, moe_fn=None)
         self.model.tier = self.tier
@@ -151,7 +169,7 @@ class SM70Engine:
         self.decoder = SM70Decoder(self.model, self.tier)
         self.spec_decoder = (SM70Decoder(self.model, self.tier, T=a.dspark_block_size + 1,
                                          dspark_arena=self.dspark_arena) if spec else None)
-        log("ready")
+        log("ready; " + memory_report(self.layer_dev))
 
     def _engram_rows(self, ids, S_: int) -> dict:
         if isinstance(ids, int):
@@ -172,10 +190,9 @@ class SM70Engine:
         m.begin_prompt()
         for k in self.tier.stats:
             self.tier.stats[k] = 0
-        for dec in (self.decoder, self.spec_decoder):
-            if dec is not None:
-                for k in dec.stats:
-                    dec.stats[k] = 0
+        for dec in self._decoders():
+            for k in dec.stats:
+                dec.stats[k] = 0
         self.decoder.use_graphs = decode == "graphs"
         assert decode != "spec" or (self.spec and temperature <= 0), "spec needs --spec and greedy decoding"
         prompt = torch.tensor(ids, device=self.layer_dev[0])
@@ -221,6 +238,7 @@ class SM70Engine:
             else:
                 S_ = c.len
                 logits = self.decoder.step(nxt, S_, self._engram_rows(nxt, S_))
+                self.tier.end_step()
         torch.cuda.synchronize()
         t_decode = time.time() - t0
         return out, {
@@ -254,6 +272,9 @@ class SM70Engine:
             rows.append(torch.log_softmax(lg.float(), -1).cpu())
         return torch.cat(rows)[n_prompt - 1 : len(ids) - 1]
 
+    def _decoders(self):
+        return [d for d in (self.decoder, self.spec_decoder) if d is not None]
+
     def _spec_loop(self, ids, logits, max_tokens, stop_ids):
         """Greedy DSpark: draft T-1 tokens after `tok`, verify [tok, drafts] in one block, keep the
         longest agreeing prefix plus the verifier's own next token, roll the caches back to it.
@@ -271,6 +292,7 @@ class SM70Engine:
             block[0] = tok
             block[1:].copy_(drafts)
             lg = dec.step(block, pos, self._engram_rows(block, pos))
+            self.tier.end_step()
             am = lg.argmax(-1)  # [tv] on the last GPU
             n_acc = am[: tv - 1].eq(drafts).to(torch.int32).cumprod(0).sum()
             v = torch.cat([n_acc.view(1).long(), am]).tolist()
@@ -307,10 +329,17 @@ def main() -> int:
     ap.add_argument("--codebook-quality", type=int, metavar="BITS",
                     help="FP4 vs a BITS-bit per-row codebook (3 = cb3) on the experts that would fit in "
                          "VRAM in that format: teacher-forced agreement, KL, and free generation")
+    ap.add_argument("--codebook-all", action="store_true",
+                    help="with --codebook-quality: re-quantize every routed expert (GPU and RAM tiers)")
     ap.add_argument("--decode", default="graphs", choices=("graphs", "steps", "model", "spec"))
     ap.add_argument("--spec", action="store_true", help="load the DSpark drafter (needed for --decode spec)")
     ap.add_argument("--hot-format", default="fp4", choices=("fp4", "cb3"),
                     help="GPU tier format: fp4 (the checkpoint's) or cb3 (3-bit, ~30%% more hot experts, lossy)")
+    ap.add_argument("--cold-format", default="fp4", choices=("fp4", "cb3"),
+                    help="RAM tier format: fp4, or cb3 (23%% less DDR4 traffic per cold expert, lossy)")
+    ap.add_argument("--expert-cache", type=float, default=0.0,
+                    help="fraction of the GPU expert slots that cache RAM-tier experts (needs cb3 hot and cold)")
+    ap.add_argument("--route-trace", help="write each prompt's decode routing (layer, expert ids) to this .npz prefix")
     ap.add_argument("--compare", help="comma-separated decode modes to run on each prompt, compared against the first")
     ap.add_argument(
         "--prompts-file", help="one prompt per line (\\n for newlines), run after --prompt"
@@ -329,6 +358,8 @@ def main() -> int:
         lazy_cold=args.lazy_cold,
         hot_pack_dir=args.hot_pack_dir,
         hot_format=args.hot_format,
+        cold_format=args.cold_format,
+        expert_cache=args.expert_cache,
         cold_pack=args.cold_pack,
         spec=args.spec or args.decode == "spec" or "spec" in (args.compare or ""),
     )
@@ -352,7 +383,12 @@ def main() -> int:
         runs = {}
         for mode in modes:
             for r in range(args.repeat):
+                trace = [] if args.route_trace else None  # one list: the steps stay in order
+                for dec in eng._decoders():
+                    dec.route_trace = trace
                 out, st, traced = eng.generate(ids, args.max_tokens, decode=mode, trace_logits=8)
+                if trace:
+                    _save_route_trace(f"{args.route_trace}-{prompts.index(prompt)}-{mode}.npz", trace)
                 stats = {k: round(v, 3) if isinstance(v, float) else v for k, v in st.items()}
                 log(f"{mode} run {r}: {json.dumps(stats)}")
                 print(repr(tok.decode(out)), flush=True)
@@ -366,6 +402,19 @@ def main() -> int:
                 log(f"compare {mode} vs {modes[0]}: first {same} tokens identical of {len(ref_out)}; "
                     f"logit rel diff per step {[round(v, 4) for v in rels]}")
     return 0
+
+
+def _save_route_trace(path: str, rows: list) -> None:
+    """Every decode step's router choices, in step order: layer [n], block size [n] and expert ids
+    [n, max T*k] (-1 padded)."""
+    import numpy as np
+
+    width = max(e.size for _, e in rows)
+    ex = np.full((len(rows), width), -1, dtype=np.int16)
+    for i, (_, e) in enumerate(rows):
+        ex[i, : e.size] = e.reshape(-1)
+    np.savez_compressed(path, layer=np.array([L for L, _ in rows], dtype=np.int16),
+                        tokens=np.array([e.shape[0] for _, e in rows], dtype=np.int16), experts=ex)
 
 
 def codebook_quality(eng: "SM70Engine", args) -> int:
@@ -385,7 +434,7 @@ def codebook_quality(eng: "SM70Engine", args) -> int:
         log(f"FP4 {st['decode_tps']:.2f} tok/s: {tok.decode(out)!r}")
     bits = args.codebook_quality
     cb_bytes = {3: 14_454_784}.get(bits, EX.EXPERT_BYTES * (bits + 0.25) / 4.25)
-    per_layer = [min(384, int(c * EX.EXPERT_BYTES / cb_bytes)) for c in eng.per_layer]
+    per_layer = [384 if args.codebook_all else min(384, int(c * EX.EXPERT_BYTES / cb_bytes)) for c in eng.per_layer]
     targets = rank_hot(TRACE, eng.args.n_layers, per_layer)
     t0 = time.time()
     n = eng.tier.simulate_codebook(targets, bits)

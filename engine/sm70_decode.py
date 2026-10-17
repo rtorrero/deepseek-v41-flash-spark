@@ -126,6 +126,7 @@ class SM70Decoder:
         # first: every other device needs its own or its layers capture onto the wrong GPU
         self.cap_streams = {d: torch.cuda.Stream(device=d) for d in self.devs}
         R.MM_TILE = 0
+        self.route_trace: list | None = None  # (layer, router ids) per layer and step, when set
         self.stats = {
             "steps": 0,
             "step_s": 0.0,
@@ -343,7 +344,10 @@ class SM70Decoder:
         self._copied.synchronize()
         self.stats["wait_s"] += time.perf_counter() - t0
         idx = self.h_idx.numpy()
-        cs = self.tier.cpu_slot[L][idx]
+        if self.route_trace is not None:
+            self.route_trace.append((L, idx.copy()))
+        self.tier.observe(L, idx)
+        cs = self.tier.cold_slots(L, idx)
         cold = cs >= 0
         n_cold = int(cold.sum())
         self.stats["cpu_pairs"] += n_cold
