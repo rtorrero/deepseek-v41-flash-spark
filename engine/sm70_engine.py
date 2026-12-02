@@ -375,6 +375,9 @@ def main() -> int:
     ap.add_argument("--stq-pack", help="routed experts from this STQ-1.75bpw pack, all on the GPUs "
                     "(--model-dir must then be DeepSeek-V4.1-Flash-1017)")
     ap.add_argument("--layer-split", help="layers per device, e.g. 11,10,10,9 (default: even)")
+    ap.add_argument("--prefill-chunk", type=int,
+                    help="prompt tokens per prefill pass (default 512; 256 with --stq-pack, whose cards keep ~1-3 "
+                         "GiB free: a 512-token chunk of a 2k prompt ran out of memory in the attention)")
     args = ap.parse_args()
     eng = SM70Engine(
         args.model_dir,
@@ -387,6 +390,7 @@ def main() -> int:
         expert_cache=args.expert_cache,
         cold_pack=args.cold_pack,
         stq_pack=args.stq_pack,
+        prefill_chunk=args.prefill_chunk or (256 if args.stq_pack else 512),
         layer_split=[int(c) for c in args.layer_split.split(",")] if args.layer_split else None,
         spec=args.spec or args.decode == "spec" or "spec" in (args.compare or ""),
     )

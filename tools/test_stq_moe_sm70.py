@@ -188,6 +188,41 @@ def test_pack(pack, rng):
     return ex
 
 
+def test_prefill(ex, rng, label):
+    """[7] the grouped prefill path against the per-pair decode path, and its cost at prefill sizes."""
+    print(f"[7] prefill path (experts decoded once per 8 pairs), {label}")
+    E = ex.gate.experts
+    T = 96
+    x = torch.randn((T, M.DIM), device=DEV).half()
+    sl = np.stack([rng.choice(E, 6, replace=False) for _ in range(T)]).astype(np.int32)
+    sl[:24, 0] = sl[0, 0]             # one hot expert with 24 pairs: three items of 8
+    sl[5, 2] = -1                     # a negative slot
+    slots = torch.from_numpy(sl).to(DEV)
+    wgt = torch.from_numpy(rng.uniform(0.05, 0.3, sl.shape).astype(np.float32)).to(DEV)
+    ref = M.moe_forward_stq(x, slots, wgt, ex, splits=1).float()
+    got = M.moe_prefill_stq(x, slots, wgt, ex).float()
+    r = float((got - ref).norm() / ref.norm())
+    check(torch.isfinite(got).all().item() and r < 1e-4, f"T={T}, top-6, a hot expert, a negative slot: "
+          f"rel {r:.1e} against the decode path")
+    for T in (256, 512):
+        x = torch.randn((T, M.DIM), device=DEV).half()
+        sl = torch.from_numpy(np.stack([rng.choice(E, 6, replace=False) for _ in range(T)]).astype(np.int32)).to(DEV)
+        w = torch.full(sl.shape, 1 / 6, device=DEV)
+        M.moe_prefill_stq(x, sl, w, ex)
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        for _ in range(3):
+            M.moe_prefill_stq(x, sl, w, ex)
+        torch.cuda.synchronize()
+        ms = (time.perf_counter() - t0) / 3 * 1e3
+        t1 = time.perf_counter()
+        M.moe_forward_stq(x, sl, w, ex, splits=1)
+        torch.cuda.synchronize()
+        old = (time.perf_counter() - t1) * 1e3
+        print(f"      T={T}: {ms:.1f} ms per layer ({T / ms * 1e3:.0f} tok/s for the routed experts of one layer); "
+              f"per-pair path {old:.1f} ms", flush=True)
+
+
 def bench(ex, rng, label):
     print(f"[6] cost, {label}")
     E = ex.gate.experts
@@ -231,6 +266,7 @@ def main() -> int:
     if args.pack:
         ex = test_pack(args.pack, rng)
         bench(ex, rng, "real layer 0 (384 experts, mixed rates)")
+        test_prefill(ex, rng, "real layer 0")
     else:
         g3 = [synth_groups(rng, (24,) * 16, M.DIM, M.INTER), synth_groups(rng, (24,) * 16, M.DIM, M.INTER),
               synth_groups(rng, (24,) * 16, M.INTER, M.DIM)]

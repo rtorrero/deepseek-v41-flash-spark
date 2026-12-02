@@ -199,6 +199,92 @@ __global__ void __launch_bounds__(WARPS * 32) stq_gemv(
   }
 }
 
+// Prefill: the same GEMV, but one warp serves up to TT pairs of ONE expert (a work item: the expert's slot and
+// a run of `rows`, the pair indices routed to it), so the expert is decoded once for all of them instead of
+// once per pair. Whole K per warp (no split: a prefill chunk has hundreds of items to fill the card).
+// part[proj, p, n] for every listed pair p, the layout stq_mid / stq_finish read with S = 1.
+// Grid (ceil(Q/WARPS), n_items, nproj).
+template <int TT>
+__global__ void __launch_bounds__(WARPS * 32) stq_gemv_rows(
+    const half* __restrict__ xt, int P, const int* __restrict__ item_slot, const int* __restrict__ item_start,
+    const int* __restrict__ item_n, const int* __restrict__ rows, Bank b0, Bank b1, int K, int N,
+    float* __restrict__ part) {
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int Q = N >> 5, IT = K >> 4;
+  const int q = blockIdx.x * WARPS + warp, item = blockIdx.y, proj = blockIdx.z;
+  if (q >= Q) return;
+  const int slot = item_slot[item], r0 = item_start[item], cnt = item_n[item];
+  const Bank& b = proj ? b1 : b0;
+  const int n = b.nhw[slot], wc = n >> 1;
+  const Row r = kPair1[(n - 24) >> 1];
+  const bool wide = n > 32;
+
+  int hi[8], lo[8], sh[8];
+  #pragma unroll
+  for (int h = 0; h < 2; ++h)
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      tap(n, 4 * lane + j, hi[h * 4 + j], lo[h * 4 + j], sh[h * 4 + j]);
+      hi[h * 4 + j] += h * wc;
+      lo[h * 4 + j] += h * wc;
+    }
+
+  const uint32_t* base = b.words + b.off[slot] + (size_t)q * IT * n;
+  const half* x[TT];
+  int pr[TT];
+  #pragma unroll
+  for (int t = 0; t < TT; ++t) {
+    pr[t] = rows[r0 + (t < cnt ? t : 0)];
+    x[t] = xt + ((size_t)proj * P + pr[t]) * K + (lane & 3) * 2;
+  }
+  float acc[4][TT];
+  #pragma unroll
+  for (int i = 0; i < 4; ++i)
+    #pragma unroll
+    for (int t = 0; t < TT; ++t) acc[i][t] = 0.f;
+  for (int it = 0; it < IT; ++it) {
+    const uint32_t* st = base + (size_t)it * n;
+    const uint32_t w0 = lane < n ? __ldg(st + lane) : 0u;
+    const uint32_t w1 = (wide && lane + 32 < n) ? __ldg(st + 32 + lane) : 0u;
+    float2 fa[TT], fb[TT];
+    #pragma unroll
+    for (int t = 0; t < TT; ++t) {
+      fa[t] = __half22float2(__ldg(reinterpret_cast<const half2*>(x[t] + it * 16)));
+      fb[t] = __half22float2(__ldg(reinterpret_cast<const half2*>(x[t] + it * 16 + 8)));
+    }
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      const uint32_t whi = fetch(w0, w1, hi[m], wide), wlo = fetch(w0, w1, lo[m], wide);
+      const float2 w = decode_pair(__funnelshift_r(wlo, whi, sh[m]) & 0xFFFFu, r);
+      float* a = acc[(m >> 2) * 2 + ((m >> 1) & 1)];
+      #pragma unroll
+      for (int t = 0; t < TT; ++t) {
+        const float2 xv = (m & 1) ? fb[t] : fa[t];
+        a[t] = fmaf(w.x, xv.x, fmaf(w.y, xv.y, a[t]));
+      }
+    }
+  }
+  #pragma unroll
+  for (int i = 0; i < 4; ++i)
+    #pragma unroll
+    for (int t = 0; t < TT; ++t) {
+      acc[i][t] += __shfl_xor_sync(FULL, acc[i][t], 1);
+      acc[i][t] += __shfl_xor_sync(FULL, acc[i][t], 2);
+    }
+  if ((lane & 3) == 0) {
+    const int c0 = lane >> 2;
+    #pragma unroll
+    for (int t = 0; t < TT; ++t) {
+      if (t >= cnt) break;
+      float* out = part + ((size_t)proj * P + pr[t]) * N + q * 32;
+      out[c0] = acc[0][t] * PAIR_SCALE;
+      out[c0 + 8] = acc[1][t] * PAIR_SCALE;
+      out[16 + c0] = acc[2][t] * PAIR_SCALE;
+      out[24 + c0] = acc[3][t] * PAIR_SCALE;
+    }
+  }
+}
+
 // g, u = fp16(svh * H(sum_s part)); h = fp16(silu(min(g, L)) * clamp(u, -L, L));
 // xd[p] = fp16(H(h * suh_down)). Grid (I/128, P).
 // The routing weight is NOT applied here (unlike fp4_moe_sm70_cuda.cu's h): xd = H(h * suh) already sits
@@ -317,6 +403,43 @@ void moe_decode_stq(torch::Tensor x, torch::Tensor slots, torch::Tensor wgt,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// Prefill-sized moe_decode_stq: the pairs are grouped by expert into work items (item_slot / item_start /
+// item_n over `rows`, at most ROWS_PER_ITEM pairs each, built by the caller from the routing), so each
+// expert is decoded once per item instead of once per pair. Same outputs and the same `parts` contract.
+// `part` [2 * P * max(I, D)] fp32 scratch.
+constexpr int ROWS_PER_ITEM = 8;
+
+void moe_prefill_stq(torch::Tensor x, torch::Tensor slots, torch::Tensor wgt,
+                     torch::Tensor item_slot, torch::Tensor item_start, torch::Tensor item_n, torch::Tensor rows,
+                     torch::Tensor gw, torch::Tensor goff, torch::Tensor gn, torch::Tensor gsuh, torch::Tensor gsvh,
+                     torch::Tensor uw, torch::Tensor uoff, torch::Tensor un, torch::Tensor usuh, torch::Tensor usvh,
+                     torch::Tensor dw, torch::Tensor doff, torch::Tensor dn, torch::Tensor dsuh, torch::Tensor dsvh,
+                     torch::Tensor xt, torch::Tensor xd, torch::Tensor part, torch::Tensor parts,
+                     int64_t topk, double limit) {
+  const int P = slots.numel(), ntok = x.size(0), D = x.size(1), I = gsvh.size(1), NI = item_slot.numel();
+  TORCH_CHECK(x.scalar_type() == torch::kHalf && x.is_contiguous(), "x must be contiguous fp16");
+  TORCH_CHECK(part.numel() >= 2 * (int64_t)P * std::max(I, D), "part scratch too small");
+  const Bank g = bank(gw, goff, gn, gsuh, gsvh), u = bank(uw, uoff, un, usuh, usvh), d = bank(dw, doff, dn, dsuh, dsvh);
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const int* sl = slots.data_ptr<int>();
+  float* pt = part.data_ptr<float>();
+  const int *is = item_slot.data_ptr<int>(), *i0 = item_start.data_ptr<int>(), *in = item_n.data_ptr<int>();
+  const int* rw = rows.data_ptr<int>();
+  stq_rotate_in<<<dim3(D / HAD, P, 2), HAD, 0, stream>>>(hp(x), D, (int)topk, sl, P, g.suh, u.suh, D, hpm(xt));
+  if (NI > 0) {
+    stq_gemv_rows<ROWS_PER_ITEM><<<dim3((I / 32 + WARPS - 1) / WARPS, NI, 2), WARPS * 32, 0, stream>>>(
+        hp(xt), P, is, i0, in, rw, g, u, D, I, pt);
+  }
+  stq_mid<<<dim3(I / HAD, P), HAD, 0, stream>>>(pt, 1, sl, P, g.svh, u.svh, d.suh, I, (float)limit, hpm(xd));
+  if (NI > 0) {
+    stq_gemv_rows<ROWS_PER_ITEM><<<dim3((D / 32 + WARPS - 1) / WARPS, NI, 1), WARPS * 32, 0, stream>>>(
+        hp(xd), P, is, i0, in, rw, d, d, I, D, pt);
+  }
+  stq_finish<<<dim3(D / HAD, P), HAD, 0, stream>>>(pt, 1, sl, wgt.data_ptr<float>(), P, (int)topk, ntok, d.svh, D,
+                                                   parts.data_ptr<float>());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 // One projection on rows x [R, in] for pairs (slots [P], row p / rdiv): out [P, out] fp32 =
 // svh * H(H(x * suh) @ W). For tests and for the dense trunk later.
 void project_stq(torch::Tensor x, int64_t rdiv, torch::Tensor slots, torch::Tensor w, torch::Tensor off,
@@ -352,6 +475,7 @@ void decode_codewords(int64_t n, torch::Tensor out) {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("moe_decode_stq", &moe_decode_stq);
+  m.def("moe_prefill_stq", &moe_prefill_stq);
   m.def("project_stq", &project_stq);
   m.def("decode_tiles", &decode_tiles);
   m.def("decode_codewords", &decode_codewords);

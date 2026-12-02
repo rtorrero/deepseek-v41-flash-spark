@@ -129,6 +129,49 @@ def moe_forward_stq(x: torch.Tensor, slots: torch.Tensor, weights: torch.Tensor,
     return parts.view(K, T, D).sum(dim=0).to(torch.float16)
 
 
+ROWS_PER_ITEM = 8  # stq_moe_sm70_cuda.cu ROWS_PER_ITEM: pairs one warp serves per decode of an expert
+
+
+def prefill_items(slots_flat: np.ndarray, per: int = ROWS_PER_ITEM):
+    """Group pairs by expert: (rows, item_slot, item_start, item_n). `rows` lists the pair indices sorted by
+    slot (negative slots dropped); item i serves rows[item_start[i] : item_start[i] + item_n[i]], all on
+    item_slot[i], at most `per` of them."""
+    p = np.flatnonzero(slots_flat >= 0)
+    order = p[np.argsort(slots_flat[p], kind="stable")]
+    s = slots_flat[order]
+    if s.size == 0:
+        z = np.zeros(0, np.int32)
+        return z, z, z, z
+    starts = np.flatnonzero(np.r_[True, s[1:] != s[:-1]])
+    ends = np.r_[starts[1:], s.size]
+    item_start = np.concatenate([np.arange(a, b, per) for a, b in zip(starts, ends)])
+    item_n = np.minimum(per, np.repeat(ends, -(-(ends - starts) // per)) - item_start)
+    return (order.astype(np.int32), s[item_start].astype(np.int32), item_start.astype(np.int32),
+            item_n.astype(np.int32))
+
+
+def moe_prefill_stq(x: torch.Tensor, slots: torch.Tensor, weights: torch.Tensor, ex: StqExperts,
+                    swiglu_limit: float = 10.0, return_parts: bool = False):
+    """`moe_forward_stq` for prefill-sized calls: each expert is decoded once per ROWS_PER_ITEM of its pairs
+    instead of once per pair. Reads the routing on the host to group it (a sync), so never in a graph."""
+    assert x.dtype == torch.float16 and x.is_contiguous() and x.shape[1] == ex.gate.d_in
+    T, K = slots.shape
+    P = T * K
+    sl = slots.reshape(-1).to(torch.int32).contiguous()
+    wg = weights.reshape(-1).float().contiguous()
+    rows, islot, istart, inum = (torch.from_numpy(a).to(x.device) for a in prefill_items(sl.cpu().numpy()))
+    D, I = ex.gate.d_in, ex.gate.d_out
+    xt = torch.empty((2, P, D), dtype=torch.float16, device=x.device)
+    xd = torch.empty((P, I), dtype=torch.float16, device=x.device)
+    part = torch.empty(2 * P * max(I, D), dtype=torch.float32, device=x.device)
+    parts = torch.empty((K * T, D), dtype=torch.float32, device=x.device)
+    ext().moe_prefill_stq(x, sl, wg, islot, istart, inum, rows, *ex.gate.args(), *ex.up.args(), *ex.down.args(),
+                          xt, xd, part, parts, K, float(swiglu_limit))
+    if return_parts:
+        return parts
+    return parts.view(K, T, D).sum(dim=0).to(torch.float16)
+
+
 def project(x: torch.Tensor, slots: torch.Tensor, bank: StqBank, rdiv: int = 1, splits: int = 4) -> torch.Tensor:
     """One projection for pairs (slots [P], input row p // rdiv of x): fp32 [P, out]."""
     sl = slots.reshape(-1).to(torch.int32).contiguous()

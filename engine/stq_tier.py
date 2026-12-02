@@ -62,6 +62,28 @@ TRUNK_LINEARS = {  # LayerWeights field -> the pack's trunk bank
 }
 
 
+class HostEmbedding:
+    """The token embedding in page-locked host memory, gathered per call and copied to the ids' device.
+
+    Measured (2026-12-02): with every STQ expert on the cards, cuda:0 kept 0.7 GiB free and a 2,048-token
+    prefill ran out of memory in the sparse attention's gather (256 MiB). The embedding is 1.3 GB of cuda:0
+    and every lookup of it happens outside the decoder's CUDA graphs (the step's input, the prefill's), a few
+    rows at a time, so it costs one small host gather and copy per step to give that memory back.
+    """
+
+    def __init__(self, table: torch.Tensor):
+        self.dtype = table.dtype
+        self.shape = table.shape
+        self.table = table.to("cpu").pin_memory()
+
+    def __getitem__(self, ids):
+        if isinstance(ids, int):
+            return self.table[ids]
+        dev = ids.device
+        rows = self.table[ids.to("cpu")]
+        return rows.pin_memory().to(dev, non_blocking=True)
+
+
 def swap_trunk(W, pack_dir: str, layer_dev: list[str], log=print) -> None:
     """Replace the release's FP8 trunk linears of every layer, and the bf16 head, by the pack's STQ banks.
 
@@ -91,6 +113,7 @@ def swap_trunk(W, pack_dir: str, layer_dev: list[str], log=print) -> None:
     W.head = ST.StqLinear.from_pack(g, "head", head_dev)
     del old
     g.close()
+    W.embed = HostEmbedding(W.embed)  # 1.3 GB of cuda:0 back (see HostEmbedding)
     for d in dict.fromkeys(layer_dev):
         with torch.cuda.device(d):
             torch.cuda.empty_cache()
@@ -127,12 +150,14 @@ class _DeviceBank:
 
 
 class StqTier:
+    DECODE_PAIRS = 64  # above this a call is prefill-sized (a DSpark block of 6 x 6 = 36 stays below)
+
     def __init__(self, pack_dir: str, release_dir: str, release_index: dict, layer_dev: list[str],
-                 log=print, max_pairs: int = 384, splits: int = 4):
-        """max_pairs: pairs per kernel call at prefill (bounds the call's fp32 scratch:
-        2 * splits * pairs * 5120 * 4 B = 63 MB at 384 pairs and 4 splits)."""
+                 log=print, prefill_pairs: int = 3072, splits: int = 4):
+        """prefill_pairs: pairs per prefill kernel call (512 tokens x 6); its scratch is
+        ~(2 * 5120 * 4 + 3 * 5120 * 2 + 2304 * 2) B a pair = ~270 MB at 3072."""
         self.layer_dev = [str(torch.device(d)) for d in layer_dev]
-        self.max_pairs, self.splits = max_pairs, splits
+        self.prefill_pairs, self.splits = prefill_pairs, splits
         self.stats = {"gpu_pairs": 0, "cpu_pairs": 0, "wait_s": 0.0, "cpu_s": 0.0, "cold_loads": 0}
         cfg = json.load(open(os.path.join(pack_dir, "config.json")))
         eq = cfg.get("expert_quant", {})
@@ -182,15 +207,20 @@ class StqTier:
 
     # ------------------------------------------------------------------ the TieredExperts interface
     def _gpu_moe(self, y, slots, weights, dev, limit):
-        """y [T, D], slots [T, k] (bank slots, via lut), weights [T, k] -> fp16 [T, D]. No host sync."""
+        """y [T, D], slots [T, k] (bank slots, via lut), weights [T, k] -> fp16 [T, D].
+
+        Decode-sized calls (at most DECODE_PAIRS pairs: a step, a DSpark block) take the per-pair GEMV, with no
+        host sync, so they capture in a CUDA graph. Anything larger is a prefill chunk: its pairs are grouped
+        by expert on the host and each expert is decoded once per 8 of its pairs (moe_prefill_stq), in calls
+        of at most `prefill_pairs` pairs to bound the scratch (~45 MB per 512 pairs)."""
         ex = self.ex[dev]
         y16 = y.to(torch.float16).contiguous()
         T, k = slots.shape
-        step = max(1, self.max_pairs // k)
-        if T <= step:
+        if T * k <= self.DECODE_PAIRS:
             return SM.moe_forward_stq(y16, slots, weights, ex, limit, splits=self.splits)
-        return torch.cat([SM.moe_forward_stq(y16[i:i + step], slots[i:i + step], weights[i:i + step], ex, limit,
-                                             splits=self.splits) for i in range(0, T, step)])
+        step = max(1, self.prefill_pairs // k)
+        return torch.cat([SM.moe_prefill_stq(y16[i:i + step], slots[i:i + step], weights[i:i + step], ex, limit)
+                          for i in range(0, T, step)])
 
     def forward(self, L: int, y: torch.Tensor, indices: torch.Tensor, weights: torch.Tensor, limit: float) -> torch.Tensor:
         """Y [T, D], router indices/weights [T, k] (release ids) -> fp32 [T, D] routed output."""

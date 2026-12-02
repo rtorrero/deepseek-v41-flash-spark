@@ -48,6 +48,9 @@ class StqLinear:
         self.suh = torch.from_numpy(np.asarray(suh, np.float16).reshape(self.groups, self.d_in).copy()).to(device)
         self.svh = torch.from_numpy(np.asarray(svh, np.float16).reshape(self.groups, self.d_out).copy()).to(device)
         self.window = window
+        # The head's dense copy would be 1.3 GB on a nearly full card, and prefill only asks it for the last
+        # rows: it keeps the GEMV. Every other bank's is at most 84 MB.
+        self.dense_prefill = self.groups * self.d_in * self.d_out * 2 <= 256 * 2**20
         # K split: enough warps to fill 80 SMs when the output is narrow (wkv: 16 tile pairs).
         q = self.groups * self.d_out // 32
         self.splits = splits or max(1, min(8, 2048 // max(q, 1)))
@@ -83,9 +86,32 @@ class StqLinear:
         xs = x.reshape(-1, x.shape[-1]).to(torch.float16).contiguous()
         od = out_dtype or x.dtype
         dt = torch.float32 if od == torch.float32 else torch.float16
-        if xs.shape[0] <= self.MAX_ROWS:
+        rows = xs.shape[0]
+        if rows <= self.MAX_ROWS:
             y = self.forward(xs, out_dtype=dt)
+        elif self.dense_prefill:
+            y = self.prefill(xs, out_dtype=dt)
         else:
             y = torch.cat([self.forward(xs[i:i + self.MAX_ROWS], out_dtype=dt)
-                           for i in range(0, xs.shape[0], self.MAX_ROWS)])
+                           for i in range(0, rows, self.MAX_ROWS)])
         return y.to(od).reshape(*lead, y.shape[-1])
+
+    def prefill(self, xs: torch.Tensor, out_dtype=torch.float16) -> torch.Tensor:
+        """Many rows: decode the bank once to dense fp16 [G, K, N] and run one cuBLAS GEMM per group.
+
+        The dense copy holds the true inner weights (half sum x 4096, O(1)), so neither it nor the GEMM's fp16
+        output sees a subnormal or comes near fp16's range (the inner sums on real layer-0 rows are O(1-10)).
+
+        The GEMV re-decodes every weight for each 8 rows, which made a 512-token prefill decode each trunk
+        linear 64 times. The dense copy is transient: 84 MB for the largest bank (wq_b, wo_b)."""
+        T = xs.shape[0]
+        G, K, N = self.groups, self.d_in, self.d_out
+        xt = torch.empty((G, T, K), dtype=torch.float16, device=xs.device)
+        ext().rotate_stq(xs, self.suh, xt)
+        wd = torch.empty((G, K, N), dtype=torch.float16, device=xs.device)
+        ext().dequant_stq(self.trellis, self.window, wd)
+        part = torch.bmm(xt, wd).float()   # [G, T, N]
+        del wd
+        y = torch.empty((T, G * N), dtype=out_dtype, device=xs.device)
+        ext().finish_stq(part, self.svh, y)
+        return y

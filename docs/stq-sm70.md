@@ -201,8 +201,33 @@ waits for it and copies the router's output down for a RAM tier that no longer e
 and B2, with a host round trip between). The kernels' own estimate is ~30 ms a token (40 x (0.46 trunk +
 0.26 routed) + 1.2 head, plus attention), so about half of the step is that structure.
 
+### Prefill (2026-12-02)
+
+The first integration ran prefill through the decode kernels: every (token, expert) pair re-decoded its
+expert, and the trunk re-decoded each linear for every 8 rows -- ~57 tok/s on a 2k prompt. Two changes:
+
+* **Trunk:** for more than 8 rows `StqLinear.prefill` decodes the bank once into a dense fp16 copy (the true
+  weights, O(1); at most 84 MB, transient) and runs one cuBLAS GEMM per group. Layer-0 trunk at T=512:
+  4.8 ms against ~58 ms; rel 2.9e-4 against the GEMV. The head keeps the GEMV (its copy would be 1.3 GB, and
+  prefill only asks it for the last rows).
+* **Routed experts:** `moe_prefill_stq` groups the chunk's pairs by expert on the host and one warp serves up
+  to 8 pairs of an expert per decode (`stq_gemv_rows`). Bit-identical to the per-pair path; layer 0 at T=512:
+  49.8 ms against 104.
+* **Memory:** the embedding moves to page-locked host memory (`HostEmbedding`, 1.3 GB of cuda:0 back) and the
+  allocator runs with `expandable_segments`; with 512-token chunks a 2k prompt still ran out of memory in the
+  attention on cuda:2 (31.2 GB of experts there), so `--stq-pack` defaults to `--prefill-chunk 256`.
+
+A 2,048-token prompt now prefills at **147 tok/s** (13.9 s; ~57 before). Profiled, GPU time: the grouped
+expert GEMV 68 %, the attention's copies and concatenations 15 %, cuBLAS (the trunk and the engine's own
+fp32 GEMMs) 11 %, the other STQ kernels 5 %. Short prompts stay at ~60 tok/s: a 45-token chunk still decodes
+most experts once. The control answers are token for token those of the first integration.
+
 ## What is left
 
+0. **Tensor cores for the prefill experts.** `stq_gemv_rows` does its multiply-adds on the FMA units, 8 rows
+   per decode. Decoding each tile into shared memory and multiplying there with Volta's `mma.m8n8k4` / WMMA
+   would make a chunk cost about one decode of every touched expert -- on the kernel numbers, several
+   hundred to ~1,000 tok/s; not measured yet.
 1. **One graph per layer (or per device) when nothing is cold.** No host round trip, no event wait per
    layer; on the kernel estimate that is the largest single step from ~15 towards ~25-30 tok/s.
 2. **Fewer instructions per weight.** The routed GEMV for T > 1 should decode once per expert for every pair

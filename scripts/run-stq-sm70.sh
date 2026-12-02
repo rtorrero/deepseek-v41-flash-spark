@@ -3,7 +3,7 @@
 # Usage: scripts/run-stq-sm70.sh <log file> [engine args, e.g. --chat --prompt "..."]
 LOG=$1; shift
 docker run --rm --name dsv41-stq --gpus all --ulimit memlock=-1 --user $(id -u):$(id -g) -e HOME=/tmp \
-  -e PYTHONDONTWRITEBYTECODE=1 -e TORCH_EXTENSIONS_DIR=/torch-ext -e TRITON_CACHE_DIR=/triton-cache \
+  -e PYTHONDONTWRITEBYTECODE=1 -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True -e TORCH_EXTENSIONS_DIR=/torch-ext -e TRITON_CACHE_DIR=/triton-cache \
   -v /mnt/12tb/dsv41-sm70/scratch/torch_ext:/torch-ext -v /mnt/12tb/dsv41-sm70/scratch/triton:/triton-cache \
   -v /home/rtorrero/Workspace/dsv41-sm70:/work -w /work \
   -v /mnt/12tb/models/DeepSeek-V4.1-Flash-1017:/mnt/12tb/models/DeepSeek-V4.1-Flash-1017:ro \

@@ -203,6 +203,31 @@ __global__ void __launch_bounds__(HAD) trunk_finish(const float* __restrict__ pa
   else y[(size_t)t * ldy + (size_t)g * N + c] = __float2half(r);
 }
 
+// Prefill: the bank's inner weights as a dense row-major fp16 [G, K, N] -- the true weights, half sum x 4096,
+// O(1), so the tensor cores never see the subnormal half sums -- for one cuBLAS GEMM over all the chunk's rows
+// instead of the GEMV once per 8 rows. One warp per tile, the tile's own tap/placement code. Grid G*IT*OT tiles.
+__global__ void trunk_dequant(const uint32_t* __restrict__ words, int n, uint32_t wmask, int IT, int OT,
+                              half* __restrict__ out) {
+  const int lane = threadIdx.x, wc = n >> 1;
+  const int tile = blockIdx.x;                     // (g * IT + tk) * OT + tn, the pack order
+  const int tn = tile % OT, tk = (tile / OT) % IT, g = tile / (OT * IT);
+  const uint32_t* tw = words + (size_t)tile * wc;
+  const uint32_t ra = lane < wc ? tw[lane] : 0u, rb = lane + 32 < wc ? tw[32 + lane] : 0u;
+  const Row r = kSpec1W15[(n - 16) >> 1];
+  const int r0 = (lane & 3) * 2, c0 = lane >> 2, N = OT * 16;
+  half* o = out + ((size_t)g * IT * 16 + tk * 16) * N + tn * 16;
+  #pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    int hi, lo, sh, fr;
+    tap(n, 4 * lane + j, hi, lo, sh, fr);
+    const uint32_t f = __funnelshift_r(fetch(ra, rb, lo, wc > 32), fetch(ra, rb, hi, wc > 32), sh);
+    const float2 w = decode2((f >> fr) & wmask, f & wmask, r);
+    const int row = r0 + ((j & 1) ? 8 : 0), col = c0 + ((j & 2) ? 8 : 0);
+    o[(size_t)row * N + col] = __float2half(w.x * SCALE);
+    o[(size_t)(row + 1) * N + col] = __float2half(w.y * SCALE);
+  }
+}
+
 __global__ void spec1_decode_tiles(const uint32_t* __restrict__ words, int n, uint32_t wmask, half* __restrict__ out) {
   const int lane = threadIdx.x, wc = n >> 1;
   const uint32_t* tw = words + (size_t)blockIdx.x * wc;
@@ -267,6 +292,43 @@ void linear_stq(torch::Tensor x, torch::Tensor trellis, torch::Tensor suh, torch
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// The three pieces of the prefill path, for tools/stq_trunk_sm70.py to put a cuBLAS GEMM between:
+// xt [G, T, K] = rotate(x [T, G*K]); wd [G, K, N] = the dense inner weights x 4096; y = finish(part [G, T, N]).
+void rotate_stq(torch::Tensor x, torch::Tensor suh, torch::Tensor xt) {
+  const int T = x.size(0), G = suh.size(0), K = suh.size(1);
+  TORCH_CHECK(x.scalar_type() == torch::kHalf && x.is_contiguous() && x.size(1) == G * K, "x [T, G*K] fp16");
+  trunk_rotate_in<<<dim3(K / HAD, T, G), HAD, 0, at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const half*>(x.data_ptr<at::Half>()), G * K,
+      reinterpret_cast<const half*>(suh.data_ptr<at::Half>()), K, T, reinterpret_cast<half*>(xt.data_ptr<at::Half>()));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void dequant_stq(torch::Tensor trellis, int64_t window, torch::Tensor wd) {
+  const int n = trellis.size(-1);
+  check_rate(n);
+  const int G = trellis.dim() == 4 ? trellis.size(0) : 1, IT = trellis.size(-3), OT = trellis.size(-2);
+  TORCH_CHECK(wd.scalar_type() == torch::kHalf && wd.numel() == (int64_t)G * IT * 16 * OT * 16, "wd [G, K, N] fp16");
+  trunk_dequant<<<G * IT * OT, 32, 0, at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const uint32_t*>(trellis.data_ptr()), n, (1u << window) - 1u, IT, OT,
+      reinterpret_cast<half*>(wd.data_ptr<at::Half>()));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void finish_stq(torch::Tensor part, torch::Tensor svh, torch::Tensor y) {
+  // part [G, T, N] fp32 (one split), y [T, G*N] fp16 or fp32
+  const int G = part.size(0), T = part.size(1), N = part.size(2);
+  TORCH_CHECK(part.scalar_type() == torch::kFloat && part.is_contiguous(), "part fp32 [G, T, N]");
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const half* sv = reinterpret_cast<const half*>(svh.data_ptr<at::Half>());
+  if (y.scalar_type() == torch::kFloat)
+    trunk_finish<float><<<dim3(N / HAD, T, G), HAD, 0, stream>>>(part.data_ptr<float>(), 1, G, T, N, sv,
+                                                               y.data_ptr<float>(), G * N);
+  else
+    trunk_finish<half><<<dim3(N / HAD, T, G), HAD, 0, stream>>>(part.data_ptr<float>(), 1, G, T, N, sv,
+                                                              reinterpret_cast<half*>(y.data_ptr<at::Half>()), G * N);
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 void decode_tiles(torch::Tensor words, int64_t n, int64_t window, torch::Tensor out) {
   check_rate(n);
   spec1_decode_tiles<<<words.numel() / n, 32, 0, at::cuda::getCurrentCUDAStream()>>>(
@@ -284,6 +346,9 @@ void decode_codewords(int64_t n, torch::Tensor out) {
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("linear_stq", &linear_stq);
+  m.def("rotate_stq", &rotate_stq);
+  m.def("dequant_stq", &dequant_stq);
+  m.def("finish_stq", &finish_stq);
   m.def("decode_tiles", &decode_tiles);
   m.def("decode_codewords", &decode_codewords);
 }

@@ -103,6 +103,28 @@ def test_real(pack, rng):
     return lins, head
 
 
+def test_prefill(lins, rng):
+    print("[5] the prefill path (dense decode once + cuBLAS) vs the GEMV, and its cost")
+    worst = 0.0
+    for base, lin in lins.items():
+        x = torch.randn((64, lin.groups * lin.d_in), device=DEV).half()
+        ref = torch.cat([lin.forward(x[i:i + 8], out_dtype=torch.float32) for i in range(0, 64, 8)])
+        got = lin.prefill(x, out_dtype=torch.float32)
+        worst = max(worst, float((got - ref).norm() / ref.norm()))
+    check(worst < 2e-3, f"8 layer-0 linears, T=64: worst rel {worst:.1e} against the GEMV")
+    for T in (128, 512):
+        xs = {b: torch.randn((T, l.groups * l.d_in), device=DEV).half() for b, l in lins.items()}
+        for b, l in lins.items():
+            l.apply(xs[b])
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        for b, l in lins.items():
+            l.apply(xs[b])
+        torch.cuda.synchronize()
+        ms = (time.perf_counter() - t0) * 1e3
+        print(f"      layer-0 trunk, T={T}: {ms:.1f} ms ({T / ms * 1e3:.0f} tok/s for one layer's trunk)", flush=True)
+
+
 def bench(lins, head):
     print("[4] cost (GPU time per call, CUDA events)")
     total = sum(l.nbytes for l in lins.values())
@@ -146,7 +168,9 @@ def main() -> int:
     test_codewords()
     test_tiles(rng)
     if args.pack:
-        bench(*test_real(args.pack, rng))
+        lins, head = test_real(args.pack, rng)
+        bench(lins, head)
+        test_prefill(lins, rng)
     print(f"\n{checks - failures}/{checks} checks passed; peak GPU memory {torch.cuda.max_memory_allocated() / 1e9:.2f} GB")
     return 1 if failures else 0
 
