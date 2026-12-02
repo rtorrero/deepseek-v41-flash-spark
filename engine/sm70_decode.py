@@ -8,6 +8,9 @@ The math is engine/fastdecode.py's (itself engine/model.py's with static buffers
   * per layer there are three graphs: A = attention + HC + router, B1 = the GPU-resident routed
     experts + the shared expert, B2 = add the RAM tier's output + the HC residual. Between A and
     B2 the host runs the RAM-tier experts on the router's output, while the GPU runs B1.
+  * with a tier that has no RAM part (`tier.all_gpu`, engine/stq_tier.py) the three are captured
+    as one graph per layer and the host never waits inside a step: it queues all 40 layers and
+    the device crossings, then synchronizes once for the logits (see `fuse`).
 """
 
 from __future__ import annotations
@@ -127,11 +130,21 @@ class SM70Decoder:
         self.cap_streams = {d: torch.cuda.Stream(device=d) for d in self.devs}
         R.MM_TILE = 0
         self.route_trace: list | None = None  # (layer, router ids) per layer and step, when set
+        # One graph per layer (A + B1 + B2) when the tier has no RAM part. With StqTier nothing is ever
+        # cold, yet the split path still waited on the host for every layer's router (record an event,
+        # synchronize, copy it down: `dec_wait_s` 52 of a 63 ms step). Measured A/B in one load
+        # (2026-12-02, STQ pack, T=1): step 63.0-63.9 -> 62.3-62.7 ms, tokens identical. Small, because
+        # those waits were hidden behind B1 on the GPU: the step is GPU-bound (the four cards run one
+        # after another, ~1.5 ms of kernels a layer; docs/stq-sm70.md). Set False to run the split path
+        # anyway (A/B); a route trace needs the router ids on the host, so it also takes the split path.
+        self.fuse = bool(getattr(tier, "all_gpu", False))
         self.stats = {
             "steps": 0,
             "step_s": 0.0,
             "cpu_s": 0.0,
             "wait_s": 0.0,
+            "launch_s": 0.0,  # host time queueing the layers (in the split path, with its waits)
+            "sync_s": 0.0,    # host time waiting at the end of the step for the GPUs to finish
             "cpu_pairs": 0,
             "gpu_pairs": 0,
         }
@@ -302,9 +315,10 @@ class SM70Decoder:
             hot.float() + R.expert_ffn(st["y"], w.sh_w1, w.sh_w2, w.sh_w3, a.swiglu_limit).float()
         )
 
-    def _layer_b2(self, L):
+    def _layer_b2(self, L, ram: bool = True):
+        """ram=False (the fused graph): no RAM-tier output to add; cpu_out would be all zeros."""
         st = self.st[self.layer_dev[L]]
-        out = (st["moe"] + st["cpu_out"]).to(R.CDT)
+        out = (st["moe"] + st["cpu_out"] if ram else st["moe"]).to(R.CDT)
         st["h"].copy_(R.hc_post(out, st["h"], st["ffn_post"], st["ffn_comb"]))
         st["pre_mix"].copy_(st["ffn_pre"])
 
@@ -390,9 +404,25 @@ class SM70Decoder:
         self._cpu_part(L, st)
         self._layer_b2(L)
 
-    def capture(self, parity: int, S_: int):
-        if parity in self.graphs:
+    def _fused_layer(self, L, sh):
+        self._layer_a(L, sh)
+        self._layer_b1(L)
+        self._layer_b2(L, ram=False)
+
+    def capture(self, parity: int, S_: int, fuse: bool = False):
+        """Graph set `(parity, fuse)`: per layer [A, B1, B2], or [A + B1 + B2] when fused."""
+        key = (parity, fuse)
+        if key in self.graphs:
             return
+        parts = (
+            (("A+B1+B2", lambda L, sh: self._fused_layer(L, sh)),)
+            if fuse
+            else (
+                ("A", lambda L, sh: self._layer_a(L, sh)),
+                ("B1", lambda L, sh: self._layer_b1(L)),
+                ("B2", lambda L, sh: self._layer_b2(L)),
+            )
+        )
         sh = {"parity": parity, "src": None}
         per_layer = []
         prev = self.layer_dev[0]
@@ -404,32 +434,32 @@ class SM70Decoder:
                 # realistic state) across, or they overwrite the previous token's window KV
                 self._cross(prev, d)
                 prev = d
-            if (d, parity) not in self.pools:  # one pool per parity: the two graph sets interleave
-                self.pools[(d, parity)] = torch.cuda.graph_pool_handle()
+            # one pool per graph set: the two parities interleave, and a fused and a split set of the
+            # same parity are replayed in different orders
+            if (d,) + key not in self.pools:
+                self.pools[(d,) + key] = torch.cuda.graph_pool_handle()
+            pool = self.pools[(d,) + key]
             gs = []
-            for fn in (
-                lambda: self._layer_a(L, sh),
-                lambda: self._layer_b1(L),
-                lambda: self._layer_b2(L),
-            ):
+            for name, fn in parts:
                 side = torch.cuda.Stream()
                 side.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(side):
-                    fn()  # warm-up (allocations, JIT) on the real state; the capture repeats it
+                    fn(L, sh)  # warm-up (allocations, JIT) on the real state; the capture repeats it
                 torch.cuda.current_stream().wait_stream(side)
                 g = torch.cuda.CUDAGraph()
                 try:
-                    with torch.cuda.graph(g, pool=self.pools[(d, parity)], stream=self.cap_streams[d]):
-                        fn()
+                    with torch.cuda.graph(g, pool=pool, stream=self.cap_streams[d]):
+                        fn(L, sh)
                 except Exception as e:
-                    raise RuntimeError(f"capture failed at layer {L} part {'A B1 B2'.split()[len(gs)]}: {e}") from e
+                    raise RuntimeError(f"capture failed at layer {L} part {name}: {e}") from e
                 gs.append(g)
             per_layer.append(gs)
-        torch.cuda.set_device(self.layer_dev[-1])
+        last = self.layer_dev[-1]
+        torch.cuda.set_device(last)
         gF = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(gF, pool=self.pools[(self.layer_dev[-1], parity)], stream=self.cap_streams[self.layer_dev[-1]]):
+        with torch.cuda.graph(gF, pool=self.pools[(last,) + key], stream=self.cap_streams[last]):
             self._final()
-        self.graphs[parity] = (per_layer, gF)
+        self.graphs[key] = (per_layer, gF)
         torch.cuda.synchronize()
 
     def _init_step(self, ids: torch.Tensor, S_: int, engram_rows) -> None:
@@ -461,14 +491,17 @@ class SM70Decoder:
         ids = ids.to(d0)
         assert ids.numel() == T, (ids.numel(), T)
         self._init_step(ids, S_, engram_rows)
-        if self.use_graphs and parity not in self.graphs:
-            self.capture(parity, S_)  # its warm-up runs move the state: start the step again
+        fuse = self.fuse and self.route_trace is None
+        key = (parity, fuse)
+        if self.use_graphs and key not in self.graphs:
+            self.capture(parity, S_, fuse)  # its warm-up runs move the state: start the step again
             self._init_step(ids, S_, engram_rows)
-        graphs = self.graphs.get(parity) if self.use_graphs else None
+        graphs = self.graphs.get(key) if self.use_graphs else None
         sh = {"parity": parity, "src": None}
         d0 = self.layer_dev[0]
         torch.cuda.set_device(d0)
         prev = d0
+        t1 = time.perf_counter()
         for L in range(a.n_layers):
             d = self.layer_dev[L]
             if d != prev:
@@ -478,6 +511,14 @@ class SM70Decoder:
             st = self.st[d]
             if graphs is None:
                 self._run_eager_layer(L, sh, S_)
+                continue
+            if fuse:
+                # B1/B2 leave the compressed caches alone, so the mirrors can follow the whole layer;
+                # their rows come from S_ on the host, which is why they stay outside the graph
+                graphs[0][L][0].replay()
+                if L in self.c.ckv:
+                    self._sync_mirrors(L, S_)
+                self.stats["gpu_pairs"] += T * a.n_activated_experts
                 continue
             gA, gB1, gB2 = graphs[0][L]
             gA.replay()
@@ -501,7 +542,10 @@ class SM70Decoder:
             )
         self.c.len = S_ + T
         out = self.logits
+        t2 = time.perf_counter()
         torch.cuda.synchronize()
+        self.stats["launch_s"] += t2 - t1
+        self.stats["sync_s"] += time.perf_counter() - t2
         self.stats["steps"] += 1
         self.stats["step_s"] += time.perf_counter() - t0
         return out

@@ -199,7 +199,48 @@ and both runs of each prompt give the same tokens.
 A step is ~62 ms. The decoder's `dec_wait_s` is ~82 % of it: per layer the host still records an event,
 waits for it and copies the router's output down for a RAM tier that no longer exists (graphs A, then B1
 and B2, with a host round trip between). The kernels' own estimate is ~30 ms a token (40 x (0.46 trunk +
-0.26 routed) + 1.2 head, plus attention), so about half of the step is that structure.
+0.26 routed) + 1.2 head, plus attention). That suggested half of the step was that structure; it was not
+(next section).
+
+### Decode: one graph per layer, and where the step really goes (2026-12-02)
+
+`StqTier.all_gpu` makes `SM70Decoder` capture A + B1 + B2 as one graph per layer (`fuse`): the host queues
+the 40 layers, the device crossings and the mirror copies without waiting, and synchronizes once for the
+logits. The split path stays for `TieredExperts` (and for `--route-trace`, which needs the router ids on
+the host). Same prompts and command as the table above, second run of each:
+
+| prompt | decode tok/s, split graphs | decode tok/s, one graph per layer | step, ms |
+|---|---:|---:|---:|
+| 17 x 23, short answer | 16.07 | 16.47 | 64.2 -> 62.5 |
+| Python Fibonacci function | 15.54 | 15.56 | 62.6 -> 62.6 |
+| two sentences in Spanish | 15.46 | 15.56 | 62.8 -> 62.4 |
+
+Token for token the same answers. In one load, A/B over the three prompts: 63.0-63.9 ms a step split,
+62.3-62.7 fused. So **about 1 %**: the host now spends ~5.4 ms a step queueing (while the GPUs run) and
+~56 ms waiting at the end, instead of 52 ms inside the layers -- those waits were never on the critical
+path, B1 ran on the GPU behind them.
+
+Where the step goes, measured with CUDA events around every fused layer graph (no profiler):
+
+* **The four cards run one after another.** With T = 1 every layer needs the previous one: cuda:0's 11
+  layers take 16.7 ms, cuda:1 16.5, cuda:2 16.0, cuda:3 13.5, the head 1.1 -- 63.8 ms, the whole step. The
+  layer graphs are back to back on each card (span = sum of the graphs within 0.1 ms).
+* **A layer is ~1.5 ms of GPU work**, not the ~0.72 of the STQ kernels alone: 1.37-1.55 ms for most layers,
+  1.6-2.2 ms for layers 1, 2, 8, 14, 20, 24, 28, 32 and 36 (the Engram layers 1 and 14 among them; the
+  others not broken down yet).
+* **~190 kernels a layer** (torch.profiler, 8 steps, ~7,600 kernels a step). The STQ kernels are about
+  half the time: trunk GEMV ~0.41 ms a layer, routed GEMV ~0.33, their small rotate/finish kernels ~0.08.
+  The other half is ~150 PyTorch/Triton kernels of 3-10 us each (on cuda:2, per layer: ~27 dtype copies and
+  `.to()` ~130 us, the two HC mix projections `_skinny_kernel` 68 us -- tools/fp32_skinny.py is tuned for
+  the GB10, 34 us for 1.5 MB on the V100 --, the rmsnorms' mean/rsqrt/pow ~80 us, the router's fp32 GEMV
+  and top-k, the attention's gathers, cats and sorts).
+* Host side, per token: ~1.8 ms outside the step, mostly the Engram rows (hash ids, NVMe, H2D) and the
+  argmax. Reading the rows lazily, while the layers before their table run (fastdecode.py's form), was
+  tried and measured: 0.3 ms a token, and not kept.
+
+So the next decode gains are on the GPU: fewer, larger kernels in graph A (the attention, norm, HC and
+router glue), and fewer instructions per weight in the two STQ GEMVs. A graph per device instead of per
+layer would only save launch gaps that the events above do not show.
 
 ### Prefill (2026-12-02)
 
@@ -255,8 +296,10 @@ and fewer instructions per decoded weight.
 
 ## What is left
 
-1. **One graph per layer (or per device) when nothing is cold.** No host round trip, no event wait per
-   layer; on the kernel estimate that is the largest single step from ~15 towards ~25-30 tok/s.
+1. **Fuse the glue of graph A.** Done: one graph per layer when nothing is cold (~1 %, see "Decode: one
+   graph per layer"). What is left there is ~150 small kernels a layer, ~0.75 ms of the ~1.5 ms: dtype
+   copies, rmsnorms, the HC mix projection (a V100 tuning of tools/fp32_skinny.py), router and attention
+   glue. Any change to their math has to be checked against the token-identical outputs above.
 2. **Fewer instructions per weight.** The routed GEMV for T > 1 should decode once per expert for every pair
    on it, as the trunk GEMV already does for its rows; for T = 1 the candidate is Volta's `mma.m8n8k4`
    (fp16 in, fp32 accumulate) in place of the conversions and FMAs. CUDA graphs remove the launch gaps.

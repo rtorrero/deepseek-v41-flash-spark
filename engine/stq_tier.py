@@ -151,6 +151,9 @@ class _DeviceBank:
 
 class StqTier:
     DECODE_PAIRS = 64  # above this a call is prefill-sized (a DSpark block of 6 x 6 = 36 stays below)
+    # Nothing is ever cold: engine/sm70_decode.py then runs each layer as one CUDA graph, with no host
+    # round trip for a RAM tier (TieredExperts has no such attribute and keeps the split graphs).
+    all_gpu = True
 
     def __init__(self, pack_dir: str, release_dir: str, release_index: dict, layer_dev: list[str],
                  log=print, prefill_pairs: int = 3072, splits: int = 4):
