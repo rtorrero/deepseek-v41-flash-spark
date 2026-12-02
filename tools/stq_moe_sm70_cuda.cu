@@ -1,0 +1,358 @@
+// stq_moe_sm70_cuda.cu -- decode-sized routed MoE on sushi's STQ/PAIR1 trellis banks, for SM70 (V100).
+//
+// The bytes are the DeepSeek-V4.1-Flash-1017 STQ-1.75bpw pack's (tools/stq_pair1.py is the format and
+// the reference). Nothing in the format needs Apple hardware: a weight pair is one 32-bit multiply, a
+// rotate, two masks and one fp16x2 add, all of which Volta has.
+//
+// A bank [in, out] is held in the rotated basis, y = svh * H(W^T H(x * suh)), so one expert is five
+// steps, each its own kernel here:
+//
+//   stq_rotate_in   xt = fp16(H(fp16(x) * suh))          per (pair, projection), gate and up together
+//   stq_gemv        inner partials = xt @ W              the trellis GEMV, split over K
+//   stq_mid         g, u = svh * H(inner); h = SwiGLU    then xd = fp16(H(h * suh_down))
+//   stq_gemv        down inner partials
+//   stq_finish      parts = wgt * svh * H(inner)         fp32, the FP4 path's `parts` contract
+//
+// The GEMV. One warp owns one OUTPUT TILE PAIR (32 output columns) of one expert over a slice of K.
+// That is exactly the unit `pair_major` stores contiguously: per K step of 16 rows, the two tiles'
+// n halfwords each, so a step is n u32 words read as one coalesced load (n <= 64: two per lane at
+// most) and redistributed with shuffles. Lane l decodes the 8 weights the tensor-core fragment order
+// gives it in each tile -- rows (l%4)*2 + {0, 1, 8, 9}, columns l/4 and l/4 + 8 -- so it needs four
+// activations per step and keeps four accumulators; the four lanes that share a column reduce at the
+// end. The window positions inside a step depend only on (n, lane), so they are computed once.
+//
+// The rate n is read per expert at run time (`nhw[slot]`): a DeepSeek layer mixes rate groups (layer
+// 0: n = 40, 32, 26 and 24), and a run-time n keeps one launch per projection and no host sync, so a
+// call can be captured in a CUDA graph. The PAIR1 row is a constant-memory lookup on n.
+//
+// A negative slot is a pair this arena does not hold: it contributes nothing and its `parts` rows are
+// zero, as in fp4_moe_sm70_cuda.cu, so the RAM tier can add its rows afterwards.
+
+#include <torch/extension.h>
+#include <c10/cuda/CUDAStream.h>
+#include <cuda_fp16.h>
+#include <stdint.h>
+
+namespace {
+
+constexpr int WARPS = 4;
+constexpr int HAD = 128;
+constexpr float HAD_SCALE = 0.08838834764831845f;  // 1/sqrt(128)
+constexpr float PAIR_SCALE = 4096.f;               // folded out of the decode, applied to each sum
+constexpr unsigned FULL = 0xffffffffu;
+
+struct Row {
+  uint32_t mult, rot, mask0, mask1;
+};
+
+// sushi PAIR1_ROWS / sashimi PAIR1_CONSTANTS, n = 24, 26 ... 64. Must match tools/stq_pair1.py.
+__constant__ Row kPair1[21] = {
+    {0x58F41BF3u, 3, 0x8ED78C13u, 0x8EEE8C03u},  {0x58F41BF3u, 3, 0x8ED78C13u, 0x8EEE8C03u},
+    {0x7AA2BE15u, 3, 0x8ED78C13u, 0x8ECE8C03u},  {0x7B229E11u, 3, 0x8ED78C13u, 0x8ECE8C03u},
+    {0x3B22BE15u, 3, 0x8ED78C13u, 0x8ECE8C03u},  {0x46C63E17u, 19, 0x8F9A8E6Eu, 0x8E258FFEu},
+    {0x46C63E17u, 19, 0x8F9A8E6Eu, 0x8E258FFEu}, {0x46C63E17u, 19, 0x8E6E8F9Au, 0x8E258FFEu},
+    {0x46C63E17u, 19, 0x8F9A8E6Eu, 0x8E258FFEu}, {0xF75D60FFu, 19, 0x8E6E8F9Au, 0x8E258FFEu},
+    {0xF75D60FFu, 19, 0x8E6E8F9Au, 0x8E258FFEu}, {0xF75D60FFu, 19, 0x8E6E8F9Au, 0x8E258FFEu},
+    {0xF75D60FFu, 19, 0x8E6E8F9Au, 0x8E258FFEu}, {0xF75D60FFu, 19, 0x8E6E8F9Au, 0x8E258FFEu},
+    {0xF75D60FFu, 19, 0x8E6E8F9Au, 0x8E258FFEu}, {0xF75D60FFu, 19, 0x8E6E8F9Au, 0x8E258FFEu},
+    {0x82439F67u, 19, 0x8E6E8F9Au, 0x8E258FAEu}, {0xE2C7FC0Du, 19, 0x8F408FB0u, 0x8F918F89u},
+    {0xE2C7FC0Du, 19, 0x8F408FA0u, 0x8F118FC9u}, {0xE2C7FC0Du, 19, 0x8F408FA0u, 0x8F118FC9u},
+    {0xE2C7FC0Du, 19, 0x8F408FA0u, 0x8F118FC9u},
+};
+
+// One projection of a layer's routed experts: every expert's `trellis_pm` bytes back to back, read as
+// u32 words; `off[e]` is expert e's first word and `nhw[e]` its rate.
+struct Bank {
+  const uint32_t* words;
+  const int64_t* off;
+  const int* nhw;
+  const half* suh;  // [E, in]
+  const half* svh;  // [E, out]
+};
+
+// Where weight 2t+1's window sits inside a tile of `wc` words (sushi unpackTile, one lap up): the word
+// of its first bit, the word of its last bit, and the right shift of that 64-bit pair.
+__device__ __forceinline__ void tap(int n, int t, int& hi, int& lo, int& sh) {
+  const int total = 16 * n, wc = n >> 1;
+  const int bit2 = (((2 * t + 2) * n) >> 4) + total;
+  const int lo_u = (bit2 - 1) >> 5;
+  hi = ((bit2 - 16) >> 5) % wc;
+  lo = lo_u % wc;
+  sh = (lo_u + 1) * 32 - bit2;
+}
+
+// Both weights of a pair from its codeword, as the fp16 half sums WITHOUT the x4096 (folded out).
+__device__ __forceinline__ float2 decode_pair(uint32_t cw, const Row& r) {
+  const uint32_t p = cw * r.mult;
+  const uint32_t a = p & r.mask0;
+  const uint32_t b = __funnelshift_l(p, p, r.rot) & r.mask1;
+  const uint32_t lo = __byte_perm(a, b, 0x5410);  // a.lo | b.lo << 16
+  const uint32_t hi = __byte_perm(a, b, 0x7632);  // a.hi | b.hi << 16
+  const half2 s = __hadd2(*reinterpret_cast<const half2*>(&lo), *reinterpret_cast<const half2*>(&hi));
+  return __half22float2(s);
+}
+
+// Word i of the current step, held one per lane in w0 (words 0..31) and w1 (32..63). `wide` is
+// warp-uniform, so every lane takes the same shuffles.
+__device__ __forceinline__ uint32_t fetch(uint32_t w0, uint32_t w1, int i, bool wide) {
+  const uint32_t a = __shfl_sync(FULL, w0, i & 31);
+  if (!wide) return a;
+  const uint32_t b = __shfl_sync(FULL, w1, i & 31);
+  return i < 32 ? a : b;
+}
+
+// In-place natural-order Walsh-Hadamard over the block's 128 threads, scaled 1/sqrt(128).
+__device__ __forceinline__ float fwht128(float v, float* s) {
+  const int i = threadIdx.x;
+  #pragma unroll
+  for (int h = 1; h < HAD; h <<= 1) {
+    __syncthreads();
+    s[i] = v;
+    __syncthreads();
+    const float o = s[i ^ h];
+    v = (i & h) ? (o - v) : (v + o);
+  }
+  return v * HAD_SCALE;
+}
+
+// ------------------------------------------------------------------------------------------ kernels
+// xt[proj, p, k] = fp16(H(fp16(x[p / rdiv, k]) * suh_proj[slot, k])). Grid (K/128, P, nproj).
+__global__ void __launch_bounds__(HAD) stq_rotate_in(
+    const half* __restrict__ x, int ldx, int rdiv, const int* __restrict__ slots, int P,
+    const half* __restrict__ suh0, const half* __restrict__ suh1, int K, half* __restrict__ xt) {
+  __shared__ float s[HAD];
+  const int p = blockIdx.y, proj = blockIdx.z, slot = slots[p];
+  if (slot < 0) return;
+  const int k = blockIdx.x * HAD + threadIdx.x;
+  const half* suh = proj ? suh1 : suh0;
+  const float v = __half2float(x[(size_t)(p / rdiv) * ldx + k]) * __half2float(suh[(size_t)slot * K + k]);
+  const float r = fwht128(v, s);
+  xt[((size_t)proj * P + p) * K + k] = __float2half(r);
+}
+
+// part[proj, s, p, n] = 4096 * sum over this split's K of xt[proj, p, k] * W_inner[k, n].
+// Grid (ceil((N/32) / WARPS), P, nproj * S).
+__global__ void __launch_bounds__(WARPS * 32) stq_gemv(
+    const half* __restrict__ xt, const int* __restrict__ slots, int P, Bank b0, Bank b1, int K, int N, int S,
+    float* __restrict__ part) {
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int Q = N >> 5, IT = K >> 4;
+  const int q = blockIdx.x * WARPS + warp, p = blockIdx.y;
+  const int proj = blockIdx.z / S, s = blockIdx.z % S;
+  const int slot = slots[p];
+  if (q >= Q || slot < 0) return;
+  const Bank& b = proj ? b1 : b0;
+  const int n = b.nhw[slot], wc = n >> 1;
+  const Row r = kPair1[(n - 24) >> 1];
+  const bool wide = n > 32;  // a step's n words need a second register per lane
+
+  // What bounds this loop, measured with Nsight Compute on a V100-PCIE (layer 0 of the pack, T=1, S=8):
+  // INSTRUCTIONS. 52.5 M executed, IPC 2.9 of 4, memory at 32 % of peak, 37.5 % occupancy (registers).
+  // Three changes were tried against this version on the same slots, and each made it slower:
+  //   * 4-6 shuffles per step instead of 16 (each lane cutting its windows out of 2-3 adjacent words):
+  //     the per-lane selects cost more than the shuffles saved (call 0.33 -> 0.44 ms);
+  //   * loading step it+1 while step it decodes: 243 -> 284 us of GEMV (more registers, no latency to hide);
+  //   * capping registers for 6/8/10 blocks per SM: 291 / 304 / 320 us.
+  // The way down is fewer instructions per weight, not more warps (see docs/stq-sm70.md).
+  int hi[8], lo[8], sh[8];
+  #pragma unroll
+  for (int h = 0; h < 2; ++h)
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      tap(n, 4 * lane + j, hi[h * 4 + j], lo[h * 4 + j], sh[h * 4 + j]);
+      hi[h * 4 + j] += h * wc;
+      lo[h * 4 + j] += h * wc;
+    }
+
+  const int it0 = (IT * s) / S, it1 = (IT * (s + 1)) / S;
+  const uint32_t* base = b.words + b.off[slot] + (size_t)q * IT * n;
+  const half* x = xt + ((size_t)proj * P + p) * K + (lane & 3) * 2;
+  float acc[4] = {0.f, 0.f, 0.f, 0.f};
+  for (int it = it0; it < it1; ++it) {
+    const uint32_t* st = base + (size_t)it * n;
+    const uint32_t w0 = lane < n ? __ldg(st + lane) : 0u;
+    const uint32_t w1 = (wide && lane + 32 < n) ? __ldg(st + 32 + lane) : 0u;
+    const float2 fa = __half22float2(__ldg(reinterpret_cast<const half2*>(x + it * 16)));
+    const float2 fb = __half22float2(__ldg(reinterpret_cast<const half2*>(x + it * 16 + 8)));
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      const uint32_t whi = fetch(w0, w1, hi[m], wide), wlo = fetch(w0, w1, lo[m], wide);
+      const uint32_t cw = __funnelshift_r(wlo, whi, sh[m]) & 0xFFFFu;
+      const float2 w = decode_pair(cw, r);
+      const float2 xv = (m & 1) ? fb : fa;  // pairs 0,2: rows r0, r0+1; pairs 1,3: rows r0+8, r0+9
+      float& a = acc[(m >> 2) * 2 + ((m >> 1) & 1)];  // tile m/4, column l/4 (pairs 0,1) or l/4+8 (2,3)
+      a = fmaf(w.x, xv.x, fmaf(w.y, xv.y, a));
+    }
+  }
+  #pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    acc[i] += __shfl_xor_sync(FULL, acc[i], 1);
+    acc[i] += __shfl_xor_sync(FULL, acc[i], 2);
+  }
+  if ((lane & 3) == 0) {
+    const int c0 = lane >> 2;
+    float* out = part + (((size_t)proj * S + s) * P + p) * N + q * 32;
+    out[c0] = acc[0] * PAIR_SCALE;
+    out[c0 + 8] = acc[1] * PAIR_SCALE;
+    out[16 + c0] = acc[2] * PAIR_SCALE;
+    out[24 + c0] = acc[3] * PAIR_SCALE;
+  }
+}
+
+// g, u = fp16(svh * H(sum_s part)); h = fp16(silu(min(g, L)) * clamp(u, -L, L));
+// xd[p] = fp16(H(h * suh_down)). Grid (I/128, P).
+// The routing weight is NOT applied here (unlike fp4_moe_sm70_cuda.cu's h): xd = H(h * suh) already sits
+// near 0.02-0.05 rms on real layer-0 experts (suh ~0.02), and a further x(1/6) pushes more of it into
+// fp16's subnormal range. The down projection is linear, so stq_finish applies the weight instead.
+__global__ void __launch_bounds__(HAD) stq_mid(
+    const float* __restrict__ part, int S, const int* __restrict__ slots, int P,
+    const half* __restrict__ svh_g, const half* __restrict__ svh_u, const half* __restrict__ suh_d, int I,
+    float limit, half* __restrict__ xd) {
+  __shared__ float s[HAD];
+  const int p = blockIdx.y, slot = slots[p];
+  if (slot < 0) return;
+  const int c = blockIdx.x * HAD + threadIdx.x;
+  float g = 0.f, u = 0.f;
+  for (int i = 0; i < S; ++i) {
+    g += part[((size_t)i * P + p) * I + c];
+    u += part[(((size_t)S + i) * P + p) * I + c];
+  }
+  g = __half2float(__float2half(fwht128(g, s) * __half2float(svh_g[(size_t)slot * I + c])));
+  u = __half2float(__float2half(fwht128(u, s) * __half2float(svh_u[(size_t)slot * I + c])));
+  if (limit > 0.f) {
+    g = fminf(g, limit);
+    u = fminf(fmaxf(u, -limit), limit);
+  }
+  const float h = __half2float(__float2half(g / (1.f + __expf(-g)) * u));
+  const float v = h * __half2float(suh_d[(size_t)slot * I + c]);
+  xd[(size_t)p * I + c] = __float2half(fwht128(v, s));
+}
+
+// parts[(p % topk) * ntok + p / topk, c] = wgt[p] * svh * H(sum_s part), fp32 (wgt null: 1). Grid (D/128, P).
+__global__ void __launch_bounds__(HAD) stq_finish(
+    const float* __restrict__ part, int S, const int* __restrict__ slots, const float* __restrict__ wgt, int P,
+    int topk, int ntok, const half* __restrict__ svh_d, int D, float* __restrict__ parts) {
+  __shared__ float s[HAD];
+  const int p = blockIdx.y, slot = slots[p];
+  const int c = blockIdx.x * HAD + threadIdx.x;
+  float* out = parts + ((size_t)(p % topk) * ntok + p / topk) * D + c;
+  if (slot < 0) {
+    *out = 0.f;
+    return;
+  }
+  float y = 0.f;
+  for (int i = 0; i < S; ++i) y += part[((size_t)i * P + p) * D + c];
+  *out = fwht128(y, s) * __half2float(svh_d[(size_t)slot * D + c]) * (wgt ? wgt[p] : 1.f);
+}
+
+// Debug/test: decode whole tiles to row-major fp16 [tiles, 256] through the GEMV's own tap and pair
+// code, so the check covers the window positions and the fragment placement the GEMV relies on.
+__global__ void stq_decode_tiles(const uint32_t* __restrict__ words, int n, half* __restrict__ out) {
+  const int lane = threadIdx.x, wc = n >> 1;
+  const uint32_t* tw = words + (size_t)blockIdx.x * wc;
+  const uint32_t w0 = lane < wc ? tw[lane] : 0u;
+  const Row r = kPair1[(n - 24) >> 1];
+  const int r0 = (lane & 3) * 2, c0 = lane >> 2;
+  half* o = out + (size_t)blockIdx.x * 256;
+  #pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    int hi, lo, sh;
+    tap(n, 4 * lane + j, hi, lo, sh);
+    const uint32_t whi = __shfl_sync(FULL, w0, hi), wlo = __shfl_sync(FULL, w0, lo);
+    const float2 w = decode_pair(__funnelshift_r(wlo, whi, sh) & 0xFFFFu, r);
+    const int row = r0 + ((j & 1) ? 8 : 0), col = c0 + ((j & 2) ? 8 : 0);
+    o[row * 16 + col] = __float2half(w.x * PAIR_SCALE);
+    o[(row + 1) * 16 + col] = __float2half(w.y * PAIR_SCALE);
+  }
+}
+
+// Debug/test: every codeword's pair at rate n, packed (w0 bits | w1 bits << 16), as stq_pair1.decode_all_codewords.
+__global__ void stq_decode_codewords(int n, uint32_t* __restrict__ out) {
+  const uint32_t cw = blockIdx.x * blockDim.x + threadIdx.x;
+  if (cw >= 65536u) return;
+  const float2 w = decode_pair(cw, kPair1[(n - 24) >> 1]);
+  const half a = __float2half(w.x * PAIR_SCALE), b = __float2half(w.y * PAIR_SCALE);
+  out[cw] = (uint32_t)__half_as_ushort(a) | ((uint32_t)__half_as_ushort(b) << 16);
+}
+
+Bank bank(const torch::Tensor& words, const torch::Tensor& off, const torch::Tensor& nhw, const torch::Tensor& suh,
+          const torch::Tensor& svh) {
+  TORCH_CHECK(words.scalar_type() == torch::kUInt16 || words.scalar_type() == torch::kInt16, "words must be 16-bit");
+  TORCH_CHECK(off.scalar_type() == torch::kInt64 && nhw.scalar_type() == torch::kInt32, "off int64, nhw int32");
+  TORCH_CHECK(suh.scalar_type() == torch::kHalf && svh.scalar_type() == torch::kHalf, "suh/svh must be fp16");
+  return Bank{reinterpret_cast<const uint32_t*>(words.data_ptr()), off.data_ptr<int64_t>(), nhw.data_ptr<int>(),
+              reinterpret_cast<const half*>(suh.data_ptr<at::Half>()),
+              reinterpret_cast<const half*>(svh.data_ptr<at::Half>())};
+}
+
+const half* hp(const torch::Tensor& t) { return reinterpret_cast<const half*>(t.data_ptr<at::Half>()); }
+half* hpm(torch::Tensor& t) { return reinterpret_cast<half*>(t.data_ptr<at::Half>()); }
+
+}  // namespace
+
+// The routed experts of one layer on fp16 x [ntok, D]: parts [topk * ntok, D] fp32, row (k * ntok + t)
+// = expert slots[t, k]'s output times wgt[t, k]. `xt` [2, P, D], `xd` [P, I] fp16 and `part`
+// [2 * S * P * max(I, D)] fp32 are caller-owned scratch (so a CUDA graph can capture the call).
+void moe_decode_stq(torch::Tensor x, torch::Tensor slots, torch::Tensor wgt,
+                    torch::Tensor gw, torch::Tensor goff, torch::Tensor gn, torch::Tensor gsuh, torch::Tensor gsvh,
+                    torch::Tensor uw, torch::Tensor uoff, torch::Tensor un, torch::Tensor usuh, torch::Tensor usvh,
+                    torch::Tensor dw, torch::Tensor doff, torch::Tensor dn, torch::Tensor dsuh, torch::Tensor dsvh,
+                    torch::Tensor xt, torch::Tensor xd, torch::Tensor part, torch::Tensor parts,
+                    int64_t topk, double limit, int64_t S) {
+  const int P = slots.numel(), ntok = x.size(0), D = x.size(1), I = gsvh.size(1);
+  TORCH_CHECK(x.scalar_type() == torch::kHalf && x.is_contiguous(), "x must be contiguous fp16");
+  TORCH_CHECK(slots.scalar_type() == torch::kInt32 && wgt.scalar_type() == torch::kFloat, "slots int32, wgt fp32");
+  TORCH_CHECK(D % 128 == 0 && I % 128 == 0, "dims must be multiples of 128");
+  TORCH_CHECK(part.numel() >= 2 * S * P * std::max(I, D), "part scratch too small");
+  const Bank g = bank(gw, goff, gn, gsuh, gsvh), u = bank(uw, uoff, un, usuh, usvh), d = bank(dw, doff, dn, dsuh, dsvh);
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const int* sl = slots.data_ptr<int>();
+  float* pt = part.data_ptr<float>();
+  stq_rotate_in<<<dim3(D / HAD, P, 2), HAD, 0, stream>>>(hp(x), D, (int)topk, sl, P, g.suh, u.suh, D, hpm(xt));
+  stq_gemv<<<dim3((I / 32 + WARPS - 1) / WARPS, P, 2 * S), WARPS * 32, 0, stream>>>(hp(xt), sl, P, g, u, D, I, S, pt);
+  stq_mid<<<dim3(I / HAD, P), HAD, 0, stream>>>(pt, S, sl, P, g.svh, u.svh, d.suh, I, (float)limit, hpm(xd));
+  stq_gemv<<<dim3((D / 32 + WARPS - 1) / WARPS, P, S), WARPS * 32, 0, stream>>>(hp(xd), sl, P, d, d, I, D, S, pt);
+  stq_finish<<<dim3(D / HAD, P), HAD, 0, stream>>>(pt, S, sl, wgt.data_ptr<float>(), P, (int)topk, ntok, d.svh, D,
+                                                   parts.data_ptr<float>());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+// One projection on rows x [R, in] for pairs (slots [P], row p / rdiv): out [P, out] fp32 =
+// svh * H(H(x * suh) @ W). For tests and for the dense trunk later.
+void project_stq(torch::Tensor x, int64_t rdiv, torch::Tensor slots, torch::Tensor w, torch::Tensor off,
+                 torch::Tensor nhw, torch::Tensor suh, torch::Tensor svh, torch::Tensor xt, torch::Tensor part,
+                 torch::Tensor out, int64_t S) {
+  const int P = slots.numel(), K = x.size(1), N = svh.size(1);
+  TORCH_CHECK(x.scalar_type() == torch::kHalf && x.is_contiguous(), "x must be contiguous fp16");
+  TORCH_CHECK(part.numel() >= S * P * N, "part scratch too small");
+  const Bank b = bank(w, off, nhw, suh, svh);
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const int* sl = slots.data_ptr<int>();
+  float* pt = part.data_ptr<float>();
+  stq_rotate_in<<<dim3(K / HAD, P, 1), HAD, 0, stream>>>(hp(x), K, (int)rdiv, sl, P, b.suh, b.suh, K, hpm(xt));
+  stq_gemv<<<dim3((N / 32 + WARPS - 1) / WARPS, P, S), WARPS * 32, 0, stream>>>(hp(xt), sl, P, b, b, K, N, S, pt);
+  stq_finish<<<dim3(N / HAD, P), HAD, 0, stream>>>(pt, S, sl, nullptr, P, 1, P, b.svh, N, out.data_ptr<float>());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void decode_tiles(torch::Tensor words, int64_t n, torch::Tensor out) {
+  TORCH_CHECK(n >= 24 && n <= 64 && n % 2 == 0, "PAIR1 rates are even n in 24..64");
+  const int tiles = words.numel() / n;
+  stq_decode_tiles<<<tiles, 32, 0, at::cuda::getCurrentCUDAStream()>>>(
+      reinterpret_cast<const uint32_t*>(words.data_ptr()), (int)n, hpm(out));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+void decode_codewords(int64_t n, torch::Tensor out) {
+  TORCH_CHECK(n >= 24 && n <= 64 && n % 2 == 0, "PAIR1 rates are even n in 24..64");
+  stq_decode_codewords<<<256, 256, 0, at::cuda::getCurrentCUDAStream()>>>((int)n,
+                                                                           reinterpret_cast<uint32_t*>(out.data_ptr()));
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("moe_decode_stq", &moe_decode_stq);
+  m.def("project_stq", &project_stq);
+  m.def("decode_tiles", &decode_tiles);
+  m.def("decode_codewords", &decode_codewords);
+}
