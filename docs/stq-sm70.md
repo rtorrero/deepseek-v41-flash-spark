@@ -317,6 +317,33 @@ running the attention core in sub-chunks would need the indexer's per-query top-
 sub-chunk), running the chunks through layers 0-20 as a pipeline over cuda:0 and cuda:1 (today one card works
 while the other waits), and fewer instructions per decoded weight.
 
+### DSpark with the pack (2026-12-02)
+
+`--spec` / `--decode spec` now work with `--stq-pack`: `swap_trunk` also swaps the three drafter stages'
+trunk (and `main_proj`) for the pack's SPEC1 banks, and `StqDrafter` holds the drafter's 3 x 128 routed
+experts (PAIR1 n=32, 3.4 GB). No layer split leaves room for them on cuda:3 alone, so they fill cuda:3 first
+and then the encoder cards: cuda:3 243, cuda:1 105, cuda:0 36 (cuda:2, with 31.2 GB of main experts, ran
+out of memory in the decoder replay with even 22 of them). A stage spread over several cards runs its MoE on
+each and sums, and the draft then runs eagerly (no single-device graph). The replay seeds the drafter
+(`dspark_seed` on its main hiddens), as v41_engine does.
+
+Measured, greedy, the control prompts, second run (tokens identical to the plain decode: lossless):
+
+| prompt | plain decode | DSpark | accepted / step | tokens / step |
+|---|---:|---:|---:|---:|
+| Python Fibonacci function | 15.6 tok/s | **22.4** | 2.58 | 3.58 |
+| two sentences in Spanish | 15.6 | 16.0 | 1.56 | 2.56 |
+| 17 x 23 (15 tokens) | 16.6 | 11.7 | 0.88 | 1.88 |
+| summarise a 2,184-token document (400 tokens) | -- | 14.9 | 1.75 | 2.76 |
+
+So DSpark pays on code and not much elsewhere, for a reason that is structural here: a verify step of 6
+tokens costs ~116 ms against ~62 for one token, because the routed-expert work is decode-bound and 6 tokens
+touch ~5x as many distinct experts (top-6 each). Grouping a block's pairs by expert would only save the
+duplicates. The draft itself is ~10 ms a step (eager, three cards).
+
+Memory: with the drafter on cuda:0/1 a long prompt's second 512-token prefill ran out of memory on cuda:1,
+so with DSpark the prefill chunk defaults to 256. DSpark stays off by default.
+
 ## What is left
 
 1. **Fuse the glue of graph A.** Done: one graph per layer when nothing is cold (~1 %, see "Decode: one

@@ -593,8 +593,11 @@ class SM70Decoder:
             idx = (scores + w.gate_bias).topk(3, dim=-1)[1]
             wts = scores.gather(1, idx)
             wts = wts / (wts.sum(dim=-1, keepdim=True) + 1e-20) * a.route_scale
-            slots = idx.to(torch.int32) + k * 128
-            out = S.moe_forward_sm70_cuda(y, slots, wts, self.dspark_arena, a.swiglu_limit).float()
+            if getattr(self.dspark_arena, "stq", False):  # engine/stq_tier.StqDrafter: the pack's experts
+                out = self.dspark_arena.moe(y, idx, wts, k, a.swiglu_limit)
+            else:
+                slots = idx.to(torch.int32) + k * 128
+                out = S.moe_forward_sm70_cuda(y, slots, wts, self.dspark_arena, a.swiglu_limit).float()
             out += R.expert_ffn(y, w.sh_w1, w.sh_w2, w.sh_w3, a.swiglu_limit).float()
             h = R.hc_post(out.to(R.CDT), residual, ffn_post, ffn_comb)
             pre_mix = ffn_pre
@@ -628,7 +631,8 @@ class SM70Decoder:
             u = torch.rand_like(self.d_noise).clamp_min(1e-30)
             self.d_noise.copy_(-torch.log(-torch.log(u)))
         t0 = time.perf_counter()
-        if not self.use_graphs:
+        # a drafter whose experts span several cards (engine/stq_tier.StqDrafter) cannot be one graph
+        if not self.use_graphs or not getattr(self.dspark_arena, "graphable", True):
             self._draft()
         else:
             if self.g_draft is None:

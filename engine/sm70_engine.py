@@ -134,7 +134,7 @@ class SM70Engine:
             swap_trunk(self.W, stq_pack, self.layer_dev, log=log)
         store = EX.ExpertStore(model_dir, index, _ReadOnlyArena(), n, transient_slots=8)
         self.dspark_arena = None
-        if spec:
+        if spec and not stq_pack:  # with the pack, StqDrafter below holds the drafter's experts
             t0 = time.time()
             last = self.layer_dev[-1]
             self.dspark_arena = K.ExpertArena(3 * 128, last)
@@ -151,9 +151,20 @@ class SM70Engine:
         if stq_pack:
             from engine.stq_tier import StqTier
 
-            assert not spec, "DSpark with the STQ tier is not wired yet"
             self.per_layer = [384] * n
             self.tier = StqTier(stq_pack, model_dir, index["weight_map"], self.layer_dev, log=log)
+            if spec:
+                from engine.stq_tier import StqDrafter
+
+                # The last card first, then the encoder cards (cuda:1, cuda:0). Measured: cuda:2 (layers 21-30,
+                # 31.2 GB of experts) cannot take any -- with 0.6 GiB, then with 1.0 GiB kept free it still ran out
+                # in the decoder replay's attention once the decoders' graph pools were captured.
+                last = self.layer_dev[-1]
+                enc = list(dict.fromkeys(self.layer_dev[:a.candidate_source_layer + 1]))
+                order = [last] + list(reversed(enc))
+                reserve = {d: 0.9 if d == last else 1.2 for d in order}
+                self.dspark_arena = StqDrafter(stq_pack, model_dir, index["weight_map"], self.W, order, reserve,
+                                               log=log)
         else:
             expert_bytes = C3.CB3_BYTES if hot_format == "cb3" else EX.EXPERT_BYTES
             if hot_per_layer is None:
@@ -224,12 +235,15 @@ class SM70Engine:
         prompt = torch.tensor(ids, device=self.layer_dev[0])
         t0 = time.time()
         logits = None
-        if self.swa_replay and not self.spec:
-            # layers 0..20 over the whole prompt, layers 21..39 once over its last window_size tokens
+        if self.swa_replay:
+            # layers 0..20 over the whole prompt, layers 21..39 once over its last window_size tokens; the
+            # drafter is seeded from the replay's main hiddens, as engine/v41_engine.py does
             for s in range(0, len(ids), self.prefill_chunk):
                 m.forward(prompt[s : s + self.prefill_chunk], s, prefill=True, need_logits=False,
                           encoder_only=True)
-            logits, _, _ = m.decoder_replay(need_logits=True)
+            logits, mh, s_rep = m.decoder_replay(need_logits=True)
+            if self.spec:
+                m.dspark_seed(mh, s_rep)
         else:
             for s in range(0, len(ids), self.prefill_chunk):
                 chunk = prompt[s : s + self.prefill_chunk]
@@ -396,6 +410,10 @@ def main() -> int:
                          "in the attention on cuda:2; with the replay only layers 0-20 see the chunk, and 1024 runs "
                          "out on cuda:0)")
     args = ap.parse_args()
+    spec = args.spec or args.decode == "spec" or "spec" in (args.compare or "")
+    # 256-token chunks with --stq-pack unless the replay keeps cuda:2/3 out of the chunk; with DSpark too,
+    # whose experts take part of cuda:0/1 (a 2k prompt's second 512-token prefill ran out of memory on cuda:1)
+    small = bool(args.stq_pack) and (args.swa_replay is False or spec)
     eng = SM70Engine(
         args.model_dir,
         args.devices.split(","),
@@ -407,10 +425,10 @@ def main() -> int:
         expert_cache=args.expert_cache,
         cold_pack=args.cold_pack,
         stq_pack=args.stq_pack,
-        prefill_chunk=args.prefill_chunk or (256 if args.stq_pack and args.swa_replay is False else 512),
+        prefill_chunk=args.prefill_chunk or (256 if small else 512),
         swa_replay=bool(args.stq_pack) if args.swa_replay is None else args.swa_replay,
         layer_split=[int(c) for c in args.layer_split.split(",")] if args.layer_split else None,
-        spec=args.spec or args.decode == "spec" or "spec" in (args.compare or ""),
+        spec=spec,
     )
     tok = eng.tokenizer
     if args.codebook_quality:

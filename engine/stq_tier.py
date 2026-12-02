@@ -41,18 +41,18 @@ def _bf16_rows(a: np.ndarray) -> list[bytes]:
     return [a[i].tobytes() for i in range(a.shape[0])]
 
 
-def router_permutation(pack_gate: np.ndarray, release_gate: np.ndarray) -> np.ndarray:
+def router_permutation(pack_gate: np.ndarray, release_gate: np.ndarray, n: int = N_EXPERTS) -> np.ndarray:
     """pack_of_release[r] = the pack's index of release expert r, by exact row match (bf16 bytes)."""
     where = {}
     for i, row in enumerate(_bf16_rows(pack_gate)):
         assert row not in where, "two identical router rows: the permutation is ambiguous"
         where[row] = i
-    out = np.empty(N_EXPERTS, dtype=np.int64)
+    out = np.empty(n, dtype=np.int64)
     for r, row in enumerate(_bf16_rows(release_gate)):
         if row not in where:
             raise ValueError(f"release router row {r} has no identical row in the pack: wrong checkpoint?")
         out[r] = where[row]
-    assert len(set(out.tolist())) == N_EXPERTS
+    assert len(set(out.tolist())) == n
     return out
 
 
@@ -107,8 +107,22 @@ def swap_trunk(W, pack_dir: str, layer_dev: list[str], log=print) -> None:
             setattr(lw, field, ST.StqLinear.from_pack(st, f"layers.{L}.{base}", dev))
             del old
         st.close()
-    g = SP.SafeTensors(os.path.join(pack_dir, "model-globals.safetensors"))
     head_dev = layer_dev[-1]
+    # the DSpark stages' trunk (loaded only with --spec), next to the head on the last card
+    for k, mw in enumerate(getattr(W, "mtp", []) or []):
+        st = SP.SafeTensors(os.path.join(pack_dir, f"model-mtp-trunk-{k}.safetensors"))
+        fields = dict(TRUNK_LINEARS, **({"main_proj": "main_proj"} if hasattr(mw, "main_proj") else {}))
+        for field, base in fields.items():
+            name = f"mtp.{k}.{base}"
+            if name + ".trellis" not in st.header:
+                continue
+            old = getattr(mw, field)
+            freed += sum(t.numel() * t.element_size() for t in vars(old).values() if torch.is_tensor(t)) \
+                if not torch.is_tensor(old) else old.numel() * old.element_size()
+            setattr(mw, field, ST.StqLinear.from_pack(st, name, head_dev))
+            del old
+        st.close()
+    g = SP.SafeTensors(os.path.join(pack_dir, "model-globals.safetensors"))
     old = W.head
     W.head = ST.StqLinear.from_pack(g, "head", head_dev)
     del old
@@ -119,6 +133,107 @@ def swap_trunk(W, pack_dir: str, layer_dev: list[str], log=print) -> None:
             torch.cuda.empty_cache()
     log(f"STQ trunk: {len(W.layers)} layers x {len(TRUNK_LINEARS)} linears and the head swapped in "
         f"({time.time() - t0:.0f}s, ~{freed / 1e9:.1f} GB of FP8 freed)")
+
+
+class StqDrafter:
+    """The DSpark drafter's routed experts (3 stages x 128, PAIR1 n=32, ~3.4 GB) from the pack, on the cards
+    that have room -- the `dspark_arena` engine/sm70_decode.py's draft hands its MoE to.
+
+    Measured (2026-12-02): with every main expert resident (layers 11/10/10/9) cuda:3 has ~3.2 GiB free, and
+    no contiguous layer split leaves room there for the drafter's 3.85 GB (trunk + experts) without pushing
+    another card below zero (layers are 2.6-3.7 GB each). So the experts fill the last card first, stage by
+    stage, and whatever does not fit goes to the other cards: a stage whose experts sit on more than one card
+    runs its MoE on each and sums (a slot a card does not hold is -1, which contributes nothing). Then the
+    draft cannot be one CUDA graph (`graphable` False) and runs eagerly; the draft is ~3 % of a step's work.
+    Speculative decoding is lossless, so none of this can change an answer, only how many drafts are taken.
+    """
+
+    stq = True
+    N_STAGE = 128
+
+    def __init__(self, pack_dir: str, release_dir: str, release_index: dict, W, devices: list[str],
+                 reserve_gib: dict, log=print):
+        """devices: the cards in fill order (the last layer's first). reserve_gib: free memory each must keep."""
+        SM.ext()
+        self.last = devices[0]
+        n_stages = len(W.mtp)
+        rel_open: dict[str, SP.SafeTensors] = {}
+
+        def release(name):
+            f = release_index[name]
+            if f not in rel_open:
+                rel_open[f] = SP.SafeTensors(os.path.join(release_dir, f))
+            return rel_open[f].get(name)
+
+        stages, self.perm = [], []
+        for k in range(n_stages):
+            st = SP.SafeTensors(os.path.join(pack_dir, f"model-mtp-{k}.safetensors"))
+            tr = SP.SafeTensors(os.path.join(pack_dir, f"model-mtp-trunk-{k}.safetensors"))
+            perm = router_permutation(tr.get(f"mtp.{k}.ffn.gate.weight"), release(f"mtp.{k}.ffn.gate.weight"),
+                                      n=self.N_STAGE)
+            self.perm.append(torch.from_numpy(perm).to(self.last))
+            pre = f"mtp.{k}.mlp.switch_mlp"
+            per_proj = {}
+            for p in PROJS:
+                gs = sorted({x.split(".")[5] for x in st.keys() if x.startswith(f"{pre}.{p}.")}, key=lambda g: int(g[1:]))
+                tpm = np.concatenate([st.get(f"{pre}.{p}.{g}.trellis_pm") for g in gs])
+                suh = np.concatenate([st.get(f"{pre}.{p}.{g}.suh") for g in gs])
+                svh = np.concatenate([st.get(f"{pre}.{p}.{g}.svh") for g in gs])
+                per_proj[p] = (tpm, suh, svh)
+            stages.append(per_proj)
+        e_bytes = sum(int(np.prod(stages[0][p][0].shape[1:])) * 2 for p in PROJS)
+
+        # place the n_stages * 128 experts, stage-major, filling the cards in order
+        order = [(k, e) for k in range(n_stages) for e in range(self.N_STAGE)]
+        at, self.place = 0, {}
+        for dev in devices:
+            free = torch.cuda.mem_get_info(dev)[0] - reserve_gib.get(dev, 0.6) * 2**30
+            fit = max(0, int(free // e_bytes))
+            take = order[at:at + fit]
+            if take:
+                self.place[dev] = take
+            at += len(take)
+            if at == len(order):
+                break
+        if at < len(order):
+            raise RuntimeError(f"DSpark experts: {len(order) - at} of {len(order)} do not fit in the free memory")
+
+        self.ex, self.lut, self.stage_devs = {}, {}, [[] for _ in range(n_stages)]
+        for dev, take in self.place.items():
+            lut = np.full(n_stages * self.N_STAGE, -1, dtype=np.int32)
+            groups = {p: [] for p in PROJS}
+            for k in range(n_stages):
+                es = np.array([e for kk, e in take if kk == k], dtype=np.int64)
+                if es.size == 0:
+                    continue
+                self.stage_devs[k].append(dev)
+                base = int((lut >= 0).sum())
+                lut[k * self.N_STAGE + es] = base + np.arange(es.size, dtype=np.int32)
+                for p in PROJS:
+                    tpm, suh, svh = stages[k][p]
+                    groups[p].append((tpm[es], suh[es], svh[es]))
+            with torch.cuda.device(dev):
+                banks = [_DeviceBank.build([groups[p]], dev) for p in PROJS]
+                torch.cuda.synchronize()
+            self.ex[dev] = SM.StqExperts(*banks)
+            self.lut[dev] = torch.from_numpy(lut).to(dev)
+        for f in rel_open.values():
+            f.close()
+        self.graphable = all(len(ds) == 1 and ds[0] == self.last for ds in self.stage_devs)
+        log("DSpark experts (STQ): " + ", ".join(f"{d} {len(t)}" for d, t in self.place.items()) +
+            ("; draft in a CUDA graph" if self.graphable else "; draft runs eagerly (experts on several cards)"))
+
+    def moe(self, y: torch.Tensor, idx: torch.Tensor, wts: torch.Tensor, k: int, limit: float) -> torch.Tensor:
+        """Stage k's routed MoE for y [td, D] on the last card; idx [td, 3] release expert ids. fp32 [td, D]."""
+        pk = (self.perm[k][idx] + k * self.N_STAGE).to(torch.int64)
+        out = None
+        for dev in self.stage_devs[k]:
+            sl = self.lut[dev][pk.to(dev)]
+            part = SM.moe_forward_stq(y.to(dev).to(torch.float16).contiguous(), sl, wts.to(dev).float(),
+                                      self.ex[dev], limit)
+            part = part.to(self.last).float()
+            out = part if out is None else out + part
+        return out
 
 
 class _DeviceBank:
