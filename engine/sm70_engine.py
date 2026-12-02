@@ -90,18 +90,27 @@ class SM70Engine:
         hot_format: str = "fp4",
         cold_format: str = "fp4",
         expert_cache: float = 0.0,
+        stq_pack: str | None = None,
+        layer_split: list[int] | None = None,
     ):
         """spec: load the DSpark drafter (its 3 x 128 experts on the last GPU, ~8 GB that the hot
         tier there gives up) so generate(decode="spec") can draft and verify blocks of 6.
         expert_cache: fraction of each layer's GPU expert slots used as a cache of the RAM tier
-        (engine/expert_cache.py; CB3 in both tiers)."""
+        (engine/expert_cache.py; CB3 in both tiers).
+        stq_pack: the routed experts come from this STQ-1.75bpw pack, all on the GPUs (engine/stq_tier.py), and
+        `model_dir` must be the checkpoint the pack was made from (Flash-1017): it supplies everything else.
+        layer_split: layers per device, in order (default: even). The STQ experts need 11/10/10/9."""
         self.model_dir = model_dir
         self.spec = spec
         self.prefill_chunk = prefill_chunk
         index = json.load(open(os.path.join(model_dir, "model.safetensors.index.json")))
         self.args = a = R.Args.from_json(os.path.join(model_dir, "inference", "config.json"))
         n = a.n_layers
-        self.layer_dev = [devices[L * len(devices) // n] for L in range(n)]
+        if layer_split:
+            assert sum(layer_split) == n and len(layer_split) == len(devices), (layer_split, n, devices)
+            self.layer_dev = [d for d, c in zip(devices, layer_split) for _ in range(c)]
+        else:
+            self.layer_dev = [devices[L * len(devices) // n] for L in range(n)]
         log(f"compute {R.CDT}, residual {R.RDT}; layers over {devices}")
         from transformers import AutoTokenizer
 
@@ -113,6 +122,10 @@ class SM70Engine:
         )
         self.caches = Caches(a, max_seq, devices[0], layer_devices=self.layer_dev)
         log(f"dense weights in {time.time() - t0:.0f}s")
+        if stq_pack:  # the pack's STQ trunk and head in place of the release's FP8 / bf16 ones
+            from engine.stq_tier import swap_trunk
+
+            swap_trunk(self.W, stq_pack, self.layer_dev, log=log)
         store = EX.ExpertStore(model_dir, index, _ReadOnlyArena(), n, transient_slots=8)
         self.dspark_arena = None
         if spec:
@@ -129,36 +142,43 @@ class SM70Engine:
                             v[5].view(*EX.S13_SHAPE))
             log(f"DSpark drafter resident on {last} in {time.time() - t0:.0f}s")
 
-        expert_bytes = C3.CB3_BYTES if hot_format == "cb3" else EX.EXPERT_BYTES
-        if hot_per_layer is None:
-            per_layer = []
-            for dev in devices:
-                layers = [L for L in range(n) if self.layer_dev[L] == dev]
-                free = torch.cuda.mem_get_info(dev)[0] - gpu_reserve_gb * 1e9
-                fit = max(0, min(384, int(free // expert_bytes) // len(layers)))
-                # an existing pack's placement is kept if it still fits, so a start with a few MB
-                # more or less free memory does not rebuild a 30 GB pack for one expert per layer
-                prev = _pack_per_layer(hot_pack_dir, hot_format, dev, layers)
-                per_layer += [prev if prev is not None and fit - 2 <= prev <= fit else fit] * len(layers)
+        if stq_pack:
+            from engine.stq_tier import StqTier
+
+            assert not spec, "DSpark with the STQ tier is not wired yet"
+            self.per_layer = [384] * n
+            self.tier = StqTier(stq_pack, model_dir, index["weight_map"], self.layer_dev, log=log)
         else:
-            per_layer = [hot_per_layer] * n
-        log(f"hot experts per layer: {sorted(set(per_layer))} ({sum(per_layer)} of {n * 384})")
-        self.per_layer = per_layer
-        hot = rank_hot(TRACE, n, per_layer)
-        static = rank_hot(TRACE, n, [int(c * (1 - expert_cache)) for c in per_layer]) if expert_cache else None
-        self.tier = TieredExperts(
-            store,
-            self.layer_dev,
-            hot,
-            lazy_cold=lazy_cold,
-            log=log,
-            max_tokens=prefill_chunk,
-            hot_pack_dir=hot_pack_dir,
-            cold_pack=cold_pack,
-            hot_format=hot_format,
-            cold_format=cold_format,
-            static=static,
-        )
+            expert_bytes = C3.CB3_BYTES if hot_format == "cb3" else EX.EXPERT_BYTES
+            if hot_per_layer is None:
+                per_layer = []
+                for dev in devices:
+                    layers = [L for L in range(n) if self.layer_dev[L] == dev]
+                    free = torch.cuda.mem_get_info(dev)[0] - gpu_reserve_gb * 1e9
+                    fit = max(0, min(384, int(free // expert_bytes) // len(layers)))
+                    # an existing pack's placement is kept if it still fits, so a start with a few MB
+                    # more or less free memory does not rebuild a 30 GB pack for one expert per layer
+                    prev = _pack_per_layer(hot_pack_dir, hot_format, dev, layers)
+                    per_layer += [prev if prev is not None and fit - 2 <= prev <= fit else fit] * len(layers)
+            else:
+                per_layer = [hot_per_layer] * n
+            log(f"hot experts per layer: {sorted(set(per_layer))} ({sum(per_layer)} of {n * 384})")
+            self.per_layer = per_layer
+            hot = rank_hot(TRACE, n, per_layer)
+            static = rank_hot(TRACE, n, [int(c * (1 - expert_cache)) for c in per_layer]) if expert_cache else None
+            self.tier = TieredExperts(
+                store,
+                self.layer_dev,
+                hot,
+                lazy_cold=lazy_cold,
+                log=log,
+                max_tokens=prefill_chunk,
+                hot_pack_dir=hot_pack_dir,
+                cold_pack=cold_pack,
+                hot_format=hot_format,
+                cold_format=cold_format,
+                static=static,
+            )
         self.model = Model(self.W, store, self.caches, moe_fn=None)
         self.model.tier = self.tier
         self.model.hash_state = make_hash_state(model_dir, self.tokenizer, max_seq, devices[0])
@@ -352,6 +372,9 @@ def main() -> int:
     ap.add_argument(
         "--cold-pack", help="the RAM tier's pack file: read, or written after a shard load"
     )
+    ap.add_argument("--stq-pack", help="routed experts from this STQ-1.75bpw pack, all on the GPUs "
+                    "(--model-dir must then be DeepSeek-V4.1-Flash-1017)")
+    ap.add_argument("--layer-split", help="layers per device, e.g. 11,10,10,9 (default: even)")
     args = ap.parse_args()
     eng = SM70Engine(
         args.model_dir,
@@ -363,6 +386,8 @@ def main() -> int:
         cold_format=args.cold_format,
         expert_cache=args.expert_cache,
         cold_pack=args.cold_pack,
+        stq_pack=args.stq_pack,
+        layer_split=[int(c) for c in args.layer_split.split(",")] if args.layer_split else None,
         spec=args.spec or args.decode == "spec" or "spec" in (args.compare or ""),
     )
     tok = eng.tokenizer

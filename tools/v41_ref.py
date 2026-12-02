@@ -392,6 +392,8 @@ def wo_a_proj(o: torch.Tensor, w, tiled: bool = False) -> torch.Tensor:
     Both Triton kernels are row-count- and row-offset-invariant by construction, so they never need
     the MM_TILE row tiling the bf16 einsum needs for chunk invariance.
     """
+    if _stq(w):  # the STQ pack's grouped wo_a: [G, IT, OT, n], group g reads o[:, g] and writes y[:, g]
+        return w.apply(o.reshape(o.size(0), -1)).view(o.size(0), w.groups, w.d_out)
     if FP4GroupedWeight is not None and isinstance(w, FP4GroupedWeight):
         if o.size(0) <= 16 or os.environ.get("DSV41_FP4_DENSE_PREFILL", "kernel") == "kernel":
             return fp4_grouped_linear(o, w)
@@ -486,12 +488,20 @@ def _head_blocked(x: torch.Tensor, head, rows: int = 16384) -> torch.Tensor:
     return out
 
 
+def _stq(w) -> bool:
+    """An STQ trunk bank (tools/stq_trunk_sm70.StqLinear), dispatched by flag so this module never imports it."""
+    return getattr(w, "is_stq", False)
+
+
 def head_logits(x: torch.Tensor, head) -> torch.Tensor:
     """LM-head logits in fp32. A bf16 head runs a bf16 GEMM (fp32 accumulate, bf16 logits) and is
     what the fast decode path always did; an fp32 head (DSV41_HEAD_FP32=1) is the reference's math.
+    An STQ head (the STQ-1.75bpw pack's, SPEC1 at K6) returns its fp32 logits from the trellis GEMV.
 
     A quantized head (DSV41_HEAD_FMT) runs its own Triton kernel at decode-sized M and the blocked
     dequant + cuBLAS above it; DSV41_HEAD_PREFILL=kernel runs the kernel at every M instead."""
+    if _stq(head):
+        return head.apply(x, torch.float32)
     quant = ((FP8Weight is not None and isinstance(head, FP8Weight))
              or (FP4Weight is not None and isinstance(head, FP4Weight)))
     if quant:
@@ -520,6 +530,8 @@ def mm(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
     """
     if (FP8Weight is not None and isinstance(w, FP8Weight)) or (FP4Weight is not None and isinstance(w, FP4Weight)):
         return dense(x, w)  # quantized-weight kernel; row-invariant by construction, not row-tiled
+    if _stq(w):
+        return w.apply(x)  # the STQ trellis GEMV: row-invariant by construction too
     B = MM_TILE
     if B <= 0 or x.ndim != 2 or x.size(0) == B:
         return F.linear(x, w)
@@ -594,7 +606,10 @@ def dense(x: torch.Tensor, w) -> torch.Tensor:
     FP4Weight (E2M1 codes + one ue8m0 scale per 32 K weights).
     FP8Weight: the Triton kernel for decode-sized M, otherwise a transient bf16 dequant + cuBLAS.
     FP4Weight: the Triton kernel at every M (BLOCK_M 16 / 64); DSV41_FP4_DENSE_PREFILL=dequant
-    restores the transient-dequant + cuBLAS shape of the fp8 path for M > 16."""
+    restores the transient-dequant + cuBLAS shape of the fp8 path for M > 16.
+    StqLinear (the STQ pack's trunk): its own trellis GEMV at every M."""
+    if _stq(w):
+        return w.apply(x)
     if FP4Weight is not None and isinstance(w, FP4Weight):
         if x.numel() // x.shape[-1] <= 16 or os.environ.get("DSV41_FP4_DENSE_PREFILL", "kernel") == "kernel":
             return fp4_linear(x, w)
@@ -613,7 +628,10 @@ def dense(x: torch.Tensor, w) -> torch.Tensor:
 
 
 def qlinear(x: torch.Tensor, w_bf16: torch.Tensor) -> torch.Tensor:
-    """Quantized-weight linear: fake-quantize the activation to fp8 (as the kernels do), bf16 GEMM."""
+    """Quantized-weight linear: fake-quantize the activation to fp8 (as the kernels do), bf16 GEMM.
+    An STQ bank takes the activation as it is: sushi runs these banks on bf16 activations, not fp8 ones."""
+    if _stq(w_bf16):
+        return w_bf16.apply(x)
     return mm(act_qdq_fp8(x), w_bf16)
 
 

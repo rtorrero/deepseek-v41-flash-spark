@@ -154,11 +154,57 @@ T=6. The head, 496 MB: 1.19 ms at T=1 (418 GB/s).
 Per token that puts the STQ weights at roughly 40 x (0.46 trunk + 0.26 routed) + 1.2 head = ~30 ms on the
 GPUs, before attention's own kernels, Engram and the hand-offs between cards; not yet measured as a whole.
 
+## End to end: `engine/sm70_engine.py --stq-pack` (2026-12-02)
+
+```bash
+python3 engine/sm70_engine.py --model-dir /mnt/12tb/models/DeepSeek-V4.1-Flash-1017 \
+  --stq-pack /mnt/12tb/dsv41-loop/stq-1.75bpw --layer-split 11,10,10,9 --chat --prompt "..."
+```
+
+(in the sglang-v100 container, with `--ulimit memlock=-1` and the 1017 checkpoint, the pack and the Engram
+directory mounted at their host paths, since the Engram shards are symlinks.)
+
+What it loads:
+
+* everything that is not a trellis bank from the Flash-1017 checkpoint, the way the engine always does
+  (norms, router, `hc_*`, compressor, indexer, Engram projections, embedding);
+* `engine/stq_tier.py: swap_trunk` then replaces each layer's wq_a/wq_b/wkv/wo_a/wo_b and shared
+  w1/w2/w3, and the head, by the pack's `StqLinear`s (tools/v41_ref.py's `dense`, `qlinear`, `mm`,
+  `wo_a_proj` and `head_logits` dispatch on `is_stq`; STQ banks take activations unquantised);
+* `StqTier`, a drop-in for `TieredExperts` with no RAM tier, holds all 15,360 routed experts, one bank per
+  device; `lut[L]` folds in the release-to-pack expert permutation, read off the two routers by exact row
+  bytes.
+
+**Memory.** The first full load kept the release's FP8 trunk and the bf16 head: cuda:0 was left with
+0.3 GiB and the decoder's graph capture ran out of memory. With the STQ trunk and head (6.5 GB of FP8 and
+bf16 freed) the cards sit at 31.0 / 29.7 / 30.6 / 30.0 GiB of 31.7, layers 11/10/10/9. DSpark does not fit
+next to it yet and is refused with `--stq-pack`.
+
+**Load time.** 2.5 min from a warm page cache (95 s for the experts), ~10 min cold from the 12 TB HDD. The
+Engram tables are on NVMe (`~/models/DeepSeek-V4.1-Flash-1017-engram`, sha256 checked against the Hub),
+symlinked from both the checkpoint and the pack.
+
+**Measured**, greedy, chat template, the prompts of the FP4 tiered run in docs/sm70-port.md, second run of
+each (graphs already captured):
+
+| prompt | decode tok/s, FP4 tiered (Oct) | decode tok/s, STQ all-GPU | prefill tok/s |
+|---|---:|---:|---:|
+| 17 x 23, short answer | 3.9 | **16.2** | 54 |
+| Python Fibonacci function | 8.8 | **15.6** | 61 |
+| two sentences in Spanish | 6.3 | **15.4** | 60 |
+
+All three answers are right (391; an iterative `fibonacci` with F(0)=0; two correct Spanish sentences),
+and both runs of each prompt give the same tokens.
+
+A step is ~62 ms. The decoder's `dec_wait_s` is ~82 % of it: per layer the host still records an event,
+waits for it and copies the router's output down for a RAM tier that no longer exists (graphs A, then B1
+and B2, with a host round trip between). The kernels' own estimate is ~30 ms a token (40 x (0.46 trunk +
+0.26 routed) + 1.2 head, plus attention), so about half of the step is that structure.
+
 ## What is left
 
-1. **Loading the pack into the engine**: per-layer `StqLinear`s and `StqExperts` on the card that owns the
-   layer, the router and the norms from the trunk files, the embedding's 4-bit affine triple, Engram from
-   NVMe/DDR4, the DSpark stages if they fit. Then the first greedy text, and tok/s end to end.
+1. **One graph per layer (or per device) when nothing is cold.** No host round trip, no event wait per
+   layer; on the kernel estimate that is the largest single step from ~15 towards ~25-30 tok/s.
 2. **Fewer instructions per weight.** The routed GEMV for T > 1 should decode once per expert for every pair
    on it, as the trunk GEMV already does for its rows; for T = 1 the candidate is Volta's `mma.m8n8k4`
    (fp16 in, fp32 accumulate) in place of the conversions and FMAs. CUDA graphs remove the launch gaps.

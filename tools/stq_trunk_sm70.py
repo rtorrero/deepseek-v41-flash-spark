@@ -33,6 +33,11 @@ def ext():
 
 
 class StqLinear:
+    # tools/v41_ref.py's dense / qlinear / wo_a_proj / head_logits dispatch on this flag (no import of this
+    # module there, so the reference keeps working on hosts without the extension).
+    is_stq = True
+    MAX_ROWS = 8  # the GEMV's rows per call; more rows (prefill) go through in chunks of this
+
     def __init__(self, trellis, suh, svh, device, window: int = stq_spec1.WINDOW, splits: int | None = None):
         tr = np.array(trellis, copy=True, order="C")  # the pack's arrays are read-only mmap views
         stq_spec1.check_rate(tr.shape[-1])
@@ -66,3 +71,21 @@ class StqLinear:
         return y
 
     __call__ = forward
+
+    def apply(self, x: torch.Tensor, out_dtype=None) -> torch.Tensor:
+        """x [..., G*K] any float dtype -> [..., G*N] in `out_dtype` (default x's), any number of rows.
+
+        Rows beyond MAX_ROWS run in chunks of MAX_ROWS: each row's result does not depend on the others in
+        its call (the GEMV reduces each row on its own, in a fixed order), so chunking changes nothing but
+        the time, and a prefill chunk of any length gives the rows a decode step would.
+        """
+        lead = x.shape[:-1]
+        xs = x.reshape(-1, x.shape[-1]).to(torch.float16).contiguous()
+        od = out_dtype or x.dtype
+        dt = torch.float32 if od == torch.float32 else torch.float16
+        if xs.shape[0] <= self.MAX_ROWS:
+            y = self.forward(xs, out_dtype=dt)
+        else:
+            y = torch.cat([self.forward(xs[i:i + self.MAX_ROWS], out_dtype=dt)
+                           for i in range(0, xs.shape[0], self.MAX_ROWS)])
+        return y.to(od).reshape(*lead, y.shape[-1])
