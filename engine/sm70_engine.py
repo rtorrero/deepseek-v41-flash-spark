@@ -92,6 +92,7 @@ class SM70Engine:
         expert_cache: float = 0.0,
         stq_pack: str | None = None,
         layer_split: list[int] | None = None,
+        swa_replay: bool = False,
     ):
         """spec: load the DSpark drafter (its 3 x 128 experts on the last GPU, ~8 GB that the hot
         tier there gives up) so generate(decode="spec") can draft and verify blocks of 6.
@@ -99,10 +100,15 @@ class SM70Engine:
         (engine/expert_cache.py; CB3 in both tiers).
         stq_pack: the routed experts come from this STQ-1.75bpw pack, all on the GPUs (engine/stq_tier.py), and
         `model_dir` must be the checkpoint the pack was made from (Flash-1017): it supplies everything else.
-        layer_split: layers per device, in order (default: even). The STQ experts need 11/10/10/9."""
+        layer_split: layers per device, in order (default: even). The STQ experts need 11/10/10/9.
+        swa_replay: prefill the prompt through the CED encoder only (layers 0..20, everything that writes global
+        KV) and replay the decoder half once over the last `window_size` tokens (Decoder SWA Bounded Replay,
+        tech report 3.2.2; NOTES.md S.2) -- engine/v41_engine.py's default. Exact for prompts of at most
+        window_size tokens, an approximation by construction beyond (v41_engine.verify_replay measures it)."""
         self.model_dir = model_dir
         self.spec = spec
         self.prefill_chunk = prefill_chunk
+        self.swa_replay = swa_replay
         index = json.load(open(os.path.join(model_dir, "model.safetensors.index.json")))
         self.args = a = R.Args.from_json(os.path.join(model_dir, "inference", "config.json"))
         n = a.n_layers
@@ -218,12 +224,19 @@ class SM70Engine:
         prompt = torch.tensor(ids, device=self.layer_dev[0])
         t0 = time.time()
         logits = None
-        for s in range(0, len(ids), self.prefill_chunk):
-            chunk = prompt[s : s + self.prefill_chunk]
-            last = s + chunk.numel() >= len(ids)
-            logits, mh = m.forward(chunk, s, prefill=True, need_logits=last)
-            if self.spec:
-                m.dspark_seed(mh, s)
+        if self.swa_replay and not self.spec:
+            # layers 0..20 over the whole prompt, layers 21..39 once over its last window_size tokens
+            for s in range(0, len(ids), self.prefill_chunk):
+                m.forward(prompt[s : s + self.prefill_chunk], s, prefill=True, need_logits=False,
+                          encoder_only=True)
+            logits, _, _ = m.decoder_replay(need_logits=True)
+        else:
+            for s in range(0, len(ids), self.prefill_chunk):
+                chunk = prompt[s : s + self.prefill_chunk]
+                last = s + chunk.numel() >= len(ids)
+                logits, mh = m.forward(chunk, s, prefill=True, need_logits=last)
+                if self.spec:
+                    m.dspark_seed(mh, s)
         torch.cuda.synchronize()
         t_prefill = time.time() - t0
         if decode == "spec":
@@ -375,9 +388,13 @@ def main() -> int:
     ap.add_argument("--stq-pack", help="routed experts from this STQ-1.75bpw pack, all on the GPUs "
                     "(--model-dir must then be DeepSeek-V4.1-Flash-1017)")
     ap.add_argument("--layer-split", help="layers per device, e.g. 11,10,10,9 (default: even)")
+    ap.add_argument("--swa-replay", action=argparse.BooleanOptionalAction, default=None,
+                    help="CED encoder prefill + Decoder SWA Bounded Replay (default: on with --stq-pack)")
     ap.add_argument("--prefill-chunk", type=int,
-                    help="prompt tokens per prefill pass (default 512; 256 with --stq-pack, whose cards keep ~1-3 "
-                         "GiB free: a 512-token chunk of a 2k prompt ran out of memory in the attention)")
+                    help="prompt tokens per prefill pass (default 512; 256 with --stq-pack --no-swa-replay: the "
+                         "cards keep ~1-3 GiB free and a full 40-layer 512-token chunk of a 2k prompt ran out of memory "
+                         "in the attention on cuda:2; with the replay only layers 0-20 see the chunk, and 1024 runs "
+                         "out on cuda:0)")
     args = ap.parse_args()
     eng = SM70Engine(
         args.model_dir,
@@ -390,7 +407,8 @@ def main() -> int:
         expert_cache=args.expert_cache,
         cold_pack=args.cold_pack,
         stq_pack=args.stq_pack,
-        prefill_chunk=args.prefill_chunk or (256 if args.stq_pack else 512),
+        prefill_chunk=args.prefill_chunk or (256 if args.stq_pack and args.swa_replay is False else 512),
+        swa_replay=bool(args.stq_pack) if args.swa_replay is None else args.swa_replay,
         layer_split=[int(c) for c in args.layer_split.split(",")] if args.layer_split else None,
         spec=args.spec or args.decode == "spec" or "spec" in (args.compare or ""),
     )

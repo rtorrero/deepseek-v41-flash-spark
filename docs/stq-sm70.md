@@ -248,10 +248,33 @@ attention copies 1.8 s, cuBLAS 1.4 s (of which ~0.85 s the engine's own fp32 GEM
 The control answers are right; the Fibonacci one now thinks in slightly different words (the tensor cores
 round differently) and writes the same code.
 
+### Decoder SWA Bounded Replay (2026-12-02)
+
+`sm70_engine.generate` ran all 40 layers over the whole prompt. `engine/v41_engine.py` (the Spark engine) has
+long defaulted to the CED split instead (NOTES.md S.2, tech report 3.2.2): `Model.forward(encoder_only=True)`
+runs layers 0..20 -- everything that writes global KV -- over the prompt, and `Model.decoder_replay()` runs
+layers 21..39 once over the last `window_size` (128) tokens. `--swa-replay` brings it here, on by default with
+`--stq-pack`. It is exact for prompts of at most 128 tokens and an approximation by construction beyond (the
+decoder layers' own window then starts inside the replay); measured against the full prefill on the same
+prompt (last-token logits):
+
+| prompt | full, 256-token chunks | replay, 256 | **replay, 512** | KL to full (replay 512) | top-1 |
+|---:|---:|---:|---:|---:|---|
+| 600 tokens | 169 tok/s | 270 | **306** | 2.4e-2 nats (2.6e-3 at chunk 256) | same |
+| 2,048 tokens | 177-181 tok/s | 340 | **412-413** | 5.6e-4 nats | same |
+
+(The KL also carries the chunk-size difference: the expert kernels group and round differently per chunk.)
+With only layers 0..20 seeing the chunk, cuda:2 and cuda:3 no longer hold the attention of a full chunk, and
+512-token chunks fit; 1024 and 2048 run out of memory on cuda:0. So `--stq-pack` now defaults to
+`--swa-replay --prefill-chunk 512` (256 with `--no-swa-replay`). The three control answers stay right.
+
+Prefill of a 2,048-token prompt: **~413 tok/s**, from ~57 at the first integration.
+
 What would move prefill further, none of it measured: larger chunks for the routed experts (the decode of the
-touched experts is a fixed cost per chunk; the attention's memory is what holds chunks at 256), running the
-chunks through layers 0-20 as a pipeline over cuda:0 and cuda:1 (today one card works while the other waits),
-and fewer instructions per decoded weight.
+touched experts is a fixed cost per chunk; the attention's memory on cuda:0 is what holds chunks at 512 --
+running the attention core in sub-chunks would need the indexer's per-query top-k and candidate pool kept per
+sub-chunk), running the chunks through layers 0-20 as a pipeline over cuda:0 and cuda:1 (today one card works
+while the other waits), and fewer instructions per decoded weight.
 
 ## What is left
 
