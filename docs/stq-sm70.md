@@ -115,23 +115,29 @@ all T rows (every token of a call shares the trunk, unlike the routed experts).
 
 ### Checked against the weights the pack was made from
 
-sushi ships no SPEC1 tile fixture, so `tools/test_stq_spec1.py` holds the decode against this host's original
-checkpoint instead. That checkpoint is the earlier V4.1-Flash and the pack is Flash-1017, a fine-tune apart:
-close agreement is expected, exact is not, and a wrong decode agrees with nothing.
+sushi ships no SPEC1 tile fixture, so `tools/test_stq_spec1.py` holds the decode against the checkpoint the
+pack was quantised from, `deepseek-ai/DeepSeek-V4.1-Flash-1017` (revision `08c8657`, on this host at
+`/mnt/12tb/models/DeepSeek-V4.1-Flash-1017`; its Engram shards 47/48 are symlinks to the pack's, which are
+byte-identical: same LFS sha256). What is left between the two is the quantisation alone; a wrong decode
+agrees with nothing.
 
-| check (layer 0) | result |
+| check (layer 0), vs Flash-1017 | result |
 |---|---|
 | both tables re-derive sushi's pinned digests | spec1-w15 `37f72431`, pair1-w16-v1 `c089b4eb` |
-| SPEC1 wq_a / wkv / wo_b / wq_b vs release FP8 | cos 0.9934 / 0.9944 / 0.9928 / 0.9938, norm ratio ~0.98 |
+| SPEC1 wq_a / wkv / wo_b / wq_b vs FP8 | cos 0.9967 / 0.9968 / 0.9962 / 0.9963, norm ratio 1.000-1.002 |
 | same bytes decoded at window 16 (control) | cos ~0.19 |
-| SPEC1 wo_a, 8 groups | cos 0.9932-0.9947 |
-| router rows (bf16) vs release | a bijection; matched cos >= 0.995, smallest margin to the runner-up 0.285 |
-| PAIR1 gate of the first expert of each rate group, via that permutation, vs release FP4 | cos 0.9635 (n=40), 0.9402 (32), 0.9002 (26), 0.8819 (24); another expert ~0.000 |
+| SPEC1 wo_a, 8 groups | cos 0.9964-0.9970 |
+| router rows (bf16) | the release's rows, permuted: matched cos 1.000, a bijection |
+| PAIR1 gate of the first expert of each rate group, via that permutation, vs FP4 | cos 0.9738 (n=40), 0.9503 (32), 0.9094 (26), 0.8915 (24); another expert ~0.000 |
+
+Against the earlier V4.1-Flash release (the checkpoint the FP4 path uses) the same checks give trunk cos
+~0.993 with a norm ratio of ~0.98 and experts 0.96 / 0.94 / 0.90 / 0.88: the difference is the fine-tune.
 
 The router check gives the pack's expert order: pack expert e is release expert `perm[e]` (layer 0 starts
 8, 28, 250, 4, 21, ...). The engine never needs it -- the pack's own router rows are already in that
 order -- but it is what any comparison against the FP4 path has to apply. The expert agreement falls with
-the rate as quantisation noise should; it is the first check of the PAIR1 decode on real weights.
+the rate as quantisation noise should: this is the per-weight cost of 1.5-2.5 bits, before the trellis
+quantiser's Hessian weighting makes the expert's OUTPUT error smaller than its weight error.
 
 ### On the card (V100-PCIE, `tools/test_stq_trunk_sm70.py --pack`)
 
@@ -173,9 +179,9 @@ docker run --rm --gpus device=0 --user $(id -u):$(id -g) -e HOME=/tmp -e PYTHOND
   tools/test_stq_moe_sm70.py --pack /pack
 # (same container) tools/test_stq_trunk_sm70.py --pack /pack
 
-# The cross-check against the release checkpoint (numpy, CPU; ~2 min)
+# The cross-check against the checkpoint the pack came from (numpy, CPU; ~2 min)
 python3 tools/test_stq_spec1.py --pack /mnt/12tb/dsv41-loop/stq-1.75bpw \
-  --release /mnt/12tb/dsv41-sm70/models/DeepSeek-V4.1-Flash
+  --release /mnt/12tb/models/DeepSeek-V4.1-Flash-1017
 ```
 
 `TORCH_EXTENSIONS_DIR` points outside the repo because `.torch_ext/` there is owned by root from earlier

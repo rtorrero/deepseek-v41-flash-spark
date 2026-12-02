@@ -3,11 +3,12 @@
   [1] Both codebook tables re-derive sushi's pinned digests (spec1-w15 37f72431, pair1-w16-v1 c089b4eb), so
       neither table here can carry a transcription error.
   [2] SPEC1 and PAIR1 read the same bitstream: SPEC1's odd codewords are PAIR1's, at every rate both admit.
-  [3] With --pack and --release (the original FP8/FP4 checkpoint), real weights. sushi ships no SPEC1 tile
-      fixture, so the decode is held against the weights it was quantised from instead: the pack is
-      Flash-1017, the release on this host is the earlier V4.1-Flash, a fine-tune apart, so the two should
-      agree closely but not exactly, and a wrong decode (window, table, tile order, orientation) agrees
-      with nothing. Every comparison carries a negative control that decodes the same bytes wrongly.
+  [3] With --pack and --release (an original FP8/FP4 checkpoint), real weights. sushi ships no SPEC1 tile
+      fixture, so the decode is held against the weights it was quantised from instead. Against Flash-1017,
+      the pack's own source, only quantisation is left (trunk cos ~0.997, router 1.000); the earlier
+      V4.1-Flash also passes, a fine-tune further away (trunk ~0.993). A wrong decode (window, table, tile
+      order, orientation) agrees with nothing, and every comparison carries a negative control that decodes
+      the same bytes wrongly.
         a. trunk linears of layer 0 (SPEC1) against the release FP8;
         b. the router: the pack's rows are the release's in rate-group order, which gives the permutation;
         c. routed experts (PAIR1) against the release FP4 under that permutation, one per rate group.
