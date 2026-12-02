@@ -1106,6 +1106,14 @@ def make_engine(args: argparse.Namespace, tok: Tok, enc) -> Engine:
         # and it wins over the flags so a JSON override is never silently ignored.
         kwargs.update(json.loads(args.engine_kwargs) if args.engine_kwargs else {})
         return V41Engine(model_dir=args.model_dir, **kwargs)
+    if args.engine == "sm70":
+        # the 4x V100 engine (engine/sm70_engine.py); its options (stq_pack, layer_split, loop, spec...) come in
+        # --engine-kwargs, see engine/sm70_api.SM70ApiEngine
+        from engine.sm70_api import SM70ApiEngine  # noqa: PLC0415 - needs torch and the GPUs
+
+        kwargs = {"max_seq": args.max_seq}
+        kwargs.update(json.loads(args.engine_kwargs) if args.engine_kwargs else {})
+        return SM70ApiEngine(model_dir=args.model_dir, **kwargs)
     raise SystemExit(f"unknown engine {args.engine!r}")
 
 
@@ -1117,9 +1125,10 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
     p.add_argument("--served-model-name", default="deepseek-v4.1-flash")
     p.add_argument("--default-thinking", choices=["off", "on"], default="off")
     p.add_argument("--default-effort", type=int, default=75, help="reasoning effort 1-100 when thinking is on")
-    p.add_argument("--engine", choices=["mock", "v41"], default="mock")
+    p.add_argument("--engine", choices=["mock", "v41", "sm70"], default="mock")
     p.add_argument("--engine-kwargs", default="",
-                   help="JSON object passed to V41Engine(model_dir=..., **kwargs); overrides the flags below")
+                   help="JSON object passed to V41Engine / SM70ApiEngine(model_dir=..., **kwargs); overrides the "
+                        "flags below")
     p.add_argument("--max-seq", type=int, default=32768,
                    help="v41 engine: KV/context length to allocate caches for (engine.max_context)")
     p.add_argument("--arena-gb", type=float, default=None,

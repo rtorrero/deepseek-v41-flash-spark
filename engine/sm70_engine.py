@@ -233,39 +233,9 @@ class SM70Engine:
         (Model.forward) or "spec" (DSpark draft + verify in graphs; greedy only).
         trace_logits > 0 also returns the first N decode logits rows, for comparing the modes."""
         c, m = self.caches, self.model
-        c.len = 0
-        c._chunk_inputs.clear()
-        for L in c.pending:
-            c.pending[L] = None
-        m.begin_prompt()
-        for k in self.tier.stats:
-            self.tier.stats[k] = 0
-        for dec in self._decoders():
-            for k in dec.stats:
-                dec.stats[k] = 0
         self.decoder.use_graphs = decode == "graphs"
         assert decode != "spec" or (self.spec and temperature <= 0), "spec needs --spec and greedy decoding"
-        prompt = torch.tensor(ids, device=self.layer_dev[0])
-        t0 = time.time()
-        logits = None
-        if self.swa_replay:
-            # layers 0..20 over the whole prompt, layers 21..39 once over its last window_size tokens; the
-            # drafter is seeded from the replay's main hiddens, as engine/v41_engine.py does
-            for s in range(0, len(ids), self.prefill_chunk):
-                m.forward(prompt[s : s + self.prefill_chunk], s, prefill=True, need_logits=False,
-                          encoder_only=True)
-            logits, mh, s_rep = m.decoder_replay(need_logits=True)
-            if self.spec:
-                m.dspark_seed(mh, s_rep)
-        else:
-            for s in range(0, len(ids), self.prefill_chunk):
-                chunk = prompt[s : s + self.prefill_chunk]
-                last = s + chunk.numel() >= len(ids)
-                logits, mh = m.forward(chunk, s, prefill=True, need_logits=last)
-                if self.spec:
-                    m.dspark_seed(mh, s)
-        torch.cuda.synchronize()
-        t_prefill = time.time() - t0
+        logits, t_prefill = self.prefill(ids)
         if decode == "spec":
             out, acc, t_decode = self._spec_loop(ids, logits, max_tokens, stop_ids)
             dec = self.spec_decoder
@@ -296,9 +266,7 @@ class SM70Engine:
                     torch.tensor([nxt], device=self.layer_dev[0]), c.len, prefill=False
                 )
             else:
-                S_ = c.len
-                logits = self.decoder.step(nxt, S_, self._engram_rows(nxt, S_))
-                self.tier.end_step()
+                logits = self.decode_step(nxt)
         torch.cuda.synchronize()
         t_decode = time.time() - t0
         return out, {
@@ -311,6 +279,49 @@ class SM70Engine:
             **{f"tier_{k}": v for k, v in self.tier.stats.items()},
             **{f"dec_{k}": v for k, v in self.decoder.stats.items()},
         }, traced
+
+    def prefill(self, ids: list[int]):
+        """Reset the caches and the counters and run the prompt; returns (logits of its last rows, seconds).
+        The next decode_step() / spec_iter() continue from it."""
+        c, m = self.caches, self.model
+        c.len = 0
+        c._chunk_inputs.clear()
+        for L in c.pending:
+            c.pending[L] = None
+        m.begin_prompt()
+        for k in self.tier.stats:
+            self.tier.stats[k] = 0
+        for dec in self._decoders():
+            for k in dec.stats:
+                dec.stats[k] = 0
+        prompt = torch.tensor(ids, device=self.layer_dev[0])
+        t0 = time.time()
+        logits = None
+        if self.swa_replay:
+            # layers 0..20 over the whole prompt, layers 21..39 once over its last window_size tokens; the
+            # drafter is seeded from the replay's main hiddens, as engine/v41_engine.py does
+            for s in range(0, len(ids), self.prefill_chunk):
+                m.forward(prompt[s : s + self.prefill_chunk], s, prefill=True, need_logits=False,
+                          encoder_only=True)
+            logits, mh, s_rep = m.decoder_replay(need_logits=True)
+            if self.spec:
+                m.dspark_seed(mh, s_rep)
+        else:
+            for s in range(0, len(ids), self.prefill_chunk):
+                chunk = prompt[s : s + self.prefill_chunk]
+                last = s + chunk.numel() >= len(ids)
+                logits, mh = m.forward(chunk, s, prefill=True, need_logits=last)
+                if self.spec:
+                    m.dspark_seed(mh, s)
+        torch.cuda.synchronize()
+        return logits, time.time() - t0
+
+    def decode_step(self, nxt: int):
+        """Forward one sampled token through the decoder (graphs unless use_graphs is off); its logits."""
+        S_ = self.caches.len
+        logits = self.decoder.step(nxt, S_, self._engram_rows(nxt, S_))
+        self.tier.end_step()
+        return logits
 
 
     def _reset(self):
@@ -336,18 +347,28 @@ class SM70Engine:
         return [d for d in (self.decoder, self.spec_decoder) if d is not None]
 
     def _spec_loop(self, ids, logits, max_tokens, stop_ids):
+        t0 = time.time()
+        out, acc = [], []
+        for burst in self.spec_iter(ids, logits, max_tokens, stop_ids, acc):
+            out += burst
+        torch.cuda.synchronize()
+        return out, acc, time.time() - t0
+
+    def spec_iter(self, ids, logits, max_tokens, stop_ids, acc: list):
         """Greedy DSpark: draft T-1 tokens after `tok`, verify [tok, drafts] in one block, keep the
         longest agreeing prefix plus the verifier's own next token, roll the caches back to it.
-        Lossless: every emitted token is the verifier's argmax given the tokens before it."""
+        Lossless: every emitted token is the verifier's argmax given the tokens before it.
+        Yields each block's tokens as it is verified (the server streams them); `acc` gets the
+        accepted-draft count of every block."""
         dec, c = self.spec_decoder, self.caches
         d0 = self.layer_dev[0]
         tv = dec.T
         tok = int(logits[-1].argmax())
-        out, acc = [tok], []
+        n_out = 1
+        yield [tok]
         pos = len(ids)  # position of `tok`, not yet forwarded
         block = torch.zeros(tv, dtype=torch.long, device=d0)
-        t0 = time.time()
-        while len(out) < max_tokens and tok not in stop_ids:
+        while n_out < max_tokens and tok not in stop_ids:
             drafts, _ = dec.draft(tok, pos - 1)
             block[0] = tok
             block[1:].copy_(drafts)
@@ -365,10 +386,10 @@ class SM70Engine:
             c.rollback(pos + a + 1)
             acc.append(a)
             pos += a + 1
-            out += emitted
             tok = emitted[-1]
-        torch.cuda.synchronize()
-        return out[:max_tokens], acc, time.time() - t0
+            emitted = emitted[: max_tokens - n_out]
+            n_out += len(emitted)
+            yield emitted
 
 
 def main() -> int:

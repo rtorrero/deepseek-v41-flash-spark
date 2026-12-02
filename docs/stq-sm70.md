@@ -381,6 +381,27 @@ Measured with R4-B'@200 (trained on this STQ pack), greedy, 4x V100:
   LiveCodeBench subset the article reports (57.6 % stock vs 75.8 % loop + LoopCD at 1.75 bits), which at
   ~11 tok/s and up to 32K tokens a problem is several hours per arm.
 
+## Serving it: `server/app.py --engine sm70` (2026-12-02)
+
+`engine/sm70_api.py` puts `SM70Engine` behind the OpenAI-compatible server (`server/engine_api.Engine`):
+`SM70Engine.prefill()` / `decode_step()` / `spec_iter()` are the pieces of `generate()` it streams from, one
+token per step with temperature / top-p sampling (seeded with the request's `seed`), or DSpark's verified
+blocks for a greedy request when it was started with `spec`. `scripts/serve-stq-sm70.sh NAME PORT MODEL
+[--loop DIR] [--spec]` runs it in the foreground in Docker, which is what llama-swap on vector does
+(`deepseek-v4.1-flash-stq` and `deepseek-v4.1-flash-loop`, port 8095, `docker stop` to unload).
+
+Measured on vector, 32K context (`--max-seq`, the default), thinking on by default:
+
+| | load through llama-swap | first request (captures the graphs) | next requests |
+| --- | --- | --- | --- |
+| stock | 61 s with the pack in page cache | 13.3 tok/s, prefill 2.5 s | 15.4 tok/s, prefill 0.6 s (T 1.0) |
+| loop R4-B' | ~60 s | 10.2 tok/s (T 1.0, seed 42) | 11.1 tok/s (greedy) |
+
+The same request with the same `seed` gives the same text twice (168 identical tokens).
+
+GPU memory after loading: 28.6-30.7 of 31.7 GiB per card. The server takes one request at a time; the rest
+wait on its lock.
+
 ## What is left
 
 1. **Fuse the glue of graph A.** Done: one graph per layer when nothing is cold (~1 %, see "Decode: one
