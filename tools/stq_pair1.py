@@ -259,7 +259,7 @@ def expert_f64(x: np.ndarray, gate, up, down, limit: float = 10.0) -> np.ndarray
 
 
 # ------------------------------------------------------------------------------------- safetensors
-_DT = {"U16": np.uint16, "F16": np.float16, "F32": np.float32, "U8": np.uint8, "I32": np.int32,
+_DT = {"U16": np.uint16, "F16": np.float16, "F32": np.float32, "U8": np.uint8, "I8": np.int8, "I32": np.int32,
        "BF16": np.uint16, "F8_E4M3": np.uint8, "F8_E8M0": np.uint8, "I64": np.int64}
 
 

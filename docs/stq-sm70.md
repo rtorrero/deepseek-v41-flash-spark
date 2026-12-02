@@ -56,6 +56,8 @@ EXL3-style trellis banks (QTIP family), as sushi defines them (MIT, `src/exl3/ex
 | `tools/stq_moe_sm70_cuda.cu` | the SM70 kernels: rotate-in, trellis GEMV, SwiGLU + rotate, finish |
 | `tools/stq_moe_sm70.py` | `StqBank` / `StqExperts` (a layer's rate groups as one bank) and `moe_forward_stq`, with the contract of `fp4_moe_sm70.moe_forward_sm70_cuda` |
 | `tools/test_stq_moe_sm70.py` | the GPU checks and the benchmark |
+| `tools/stq_spec1.py`, `tools/test_stq_spec1.py` | the SPEC1 reference (trunk), the table digests, and the cross-check against the release checkpoint |
+| `tools/stq_trunk_sm70_cuda.cu`, `tools/stq_trunk_sm70.py`, `tools/test_stq_trunk_sm70.py` | the trunk kernels, `StqLinear`, their GPU checks |
 
 ## Measured (V100-PCIE-32GB, 2026-12-02)
 
@@ -99,17 +101,62 @@ Tried and measured slower, on the same slots:
 | prefetch step it+1 while decoding step it | GEMV 243 -> 284 us |
 | cap registers for 6 / 8 / 10 blocks per SM | 291 / 304 / 320 us |
 
+## The trunk: SPEC1 (tools/stq_spec1.py, tools/stq_trunk_sm70_cuda.cu)
+
+Every dense linear of a layer -- `attn.wq_a`, `wq_b`, `wkv`, the 8-group `wo_a`, `wo_b`, and
+`ffn.shared_experts.w1/w2/w3` -- is a SPEC1 bank at n=64 (K4); the head is SPEC1 at n=96 (K6). What differs
+from PAIR1: every weight has its own codeword (even and odd windows, cut from one funnel whose high word holds
+the even window's first bit), masked to 15 bits; one `(mult, mask)` row per rate from sushi's `spec1-w15`
+table; banks in pack order `[IT, OT, n]` (`[G, IT, OT, n]` for `wo_a`). Norms, `attn_sink`, the `hc_*`
+mixers and the router `ffn.gate.{weight,bias,bias_vl}` are stored as released.
+
+`StqLinear` (tools/stq_trunk_sm70.py) runs one bank on rows [T, G*K], T <= 8, decoding each weight once for
+all T rows (every token of a call shares the trunk, unlike the routed experts).
+
+### Checked against the weights the pack was made from
+
+sushi ships no SPEC1 tile fixture, so `tools/test_stq_spec1.py` holds the decode against this host's original
+checkpoint instead. That checkpoint is the earlier V4.1-Flash and the pack is Flash-1017, a fine-tune apart:
+close agreement is expected, exact is not, and a wrong decode agrees with nothing.
+
+| check (layer 0) | result |
+|---|---|
+| both tables re-derive sushi's pinned digests | spec1-w15 `37f72431`, pair1-w16-v1 `c089b4eb` |
+| SPEC1 wq_a / wkv / wo_b / wq_b vs release FP8 | cos 0.9934 / 0.9944 / 0.9928 / 0.9938, norm ratio ~0.98 |
+| same bytes decoded at window 16 (control) | cos ~0.19 |
+| SPEC1 wo_a, 8 groups | cos 0.9932-0.9947 |
+| router rows (bf16) vs release | a bijection; matched cos >= 0.995, smallest margin to the runner-up 0.285 |
+| PAIR1 gate of the first expert of each rate group, via that permutation, vs release FP4 | cos 0.9635 (n=40), 0.9402 (32), 0.9002 (26), 0.8819 (24); another expert ~0.000 |
+
+The router check gives the pack's expert order: pack expert e is release expert `perm[e]` (layer 0 starts
+8, 28, 250, 4, 21, ...). The engine never needs it -- the pack's own router rows are already in that
+order -- but it is what any comparison against the FP4 path has to apply. The expert agreement falls with
+the rate as quantisation noise should; it is the first check of the PAIR1 decode on real weights.
+
+### On the card (V100-PCIE, `tools/test_stq_trunk_sm70.py --pack`)
+
+| check | result |
+|---|---|
+| every 15-bit codeword at n = 16 .. 128, GPU vs reference | bit-exact |
+| whole tiles, all 57 rates | bit-exact |
+| the 8 real layer-0 linears vs float64, T = 1 and 3 | rel 2.0-2.2e-04 |
+| the head, first 1024 logits, T = 2 | rel 2.2e-04 |
+
+Cost (CUDA events, launches from Python): the layer-0 trunk, 8 linears, 81 MB: 0.46 ms at T=1, 0.79 ms at
+T=6. The head, 496 MB: 1.19 ms at T=1 (418 GB/s).
+
+Per token that puts the STQ weights at roughly 40 x (0.46 trunk + 0.26 routed) + 1.2 head = ~30 ms on the
+GPUs, before attention's own kernels, Engram and the hand-offs between cards; not yet measured as a whole.
+
 ## What is left
 
-1. **The trunk: SPEC1** (attention projections, shared experts, the head at n=96). Single-codeword
-   hash-mask decode with a per-rate `(mult, mask)` row from sushi's `spec1-w15` table, window 15. Same
-   GEMV skeleton, different decode and tile order (the trunk banks are in pack order, not pair_major).
-2. **Loading the pack into the engine**: per-layer `StqExperts` on the card that owns the layer, the
-   router from the trunk files (group order), the embedding's 4-bit affine triple, Engram from NVMe/DDR4.
-3. **Fewer instructions per weight in the GEMV.** For T > 1 (DSpark verification, prefill) decode once
-   and apply to every pair on the same expert, as `fp4_moe_sm70_cuda.cu` does with `tw`; for T = 1 the
-   candidates are Volta's `mma.m8n8k4` (fp16 in, fp32 accumulate) in place of the conversions and FMAs.
-4. **The loop** (`R4-B'@200`): layers 24-35 twice with LoRA, the gated entry, LoopCD before layer 36 and a
+1. **Loading the pack into the engine**: per-layer `StqLinear`s and `StqExperts` on the card that owns the
+   layer, the router and the norms from the trunk files, the embedding's 4-bit affine triple, Engram from
+   NVMe/DDR4, the DSpark stages if they fit. Then the first greedy text, and tok/s end to end.
+2. **Fewer instructions per weight.** The routed GEMV for T > 1 should decode once per expert for every pair
+   on it, as the trunk GEMV already does for its rows; for T = 1 the candidate is Volta's `mma.m8n8k4`
+   (fp16 in, fp32 accumulate) in place of the conversions and FMAs. CUDA graphs remove the launch gaps.
+3. **The loop** (`R4-B'@200`): layers 24-35 twice with LoRA, the gated entry, LoopCD before layer 36 and a
    separate 128-token SWA ring per pass (vllm_loop/DESIGN.md in the eval kit has the exact math).
 
 ## How to run
@@ -124,6 +171,11 @@ docker run --rm --gpus device=0 --user $(id -u):$(id -g) -e HOME=/tmp -e PYTHOND
   --entrypoint python3 -v ~/Workspace/dsv41-sm70:/work -w /work \
   -v /mnt/12tb/dsv41-loop/stq-1.75bpw:/pack:ro geesegeesegeese/sglang-v100:v100-qwen38-flash-next-v4 \
   tools/test_stq_moe_sm70.py --pack /pack
+# (same container) tools/test_stq_trunk_sm70.py --pack /pack
+
+# The cross-check against the release checkpoint (numpy, CPU; ~2 min)
+python3 tools/test_stq_spec1.py --pack /mnt/12tb/dsv41-loop/stq-1.75bpw \
+  --release /mnt/12tb/dsv41-sm70/models/DeepSeek-V4.1-Flash
 ```
 
 `TORCH_EXTENSIONS_DIR` points outside the repo because `.torch_ext/` there is owned by root from earlier
