@@ -307,6 +307,26 @@ class Model:
         if self.dev.startswith("cuda"):
             torch.cuda.set_device(self.dev)
 
+    def _loop_op(self, it, h, pre_mix, lst: dict):
+        """One non-layer step of the loop plan (engine/loop.py): keep the anchor after layer 23, enter a
+        pass from it, keep the state LoopCD contrasts against, apply LoopCD."""
+        from engine.loop import entry_apply, loop_cd  # lazy: the reference paths never need it
+
+        loop, kind = self.loop, it[0]
+        if kind == "anchor":
+            lst["anchor"] = (h, pre_mix)
+        elif kind == "entry":
+            ah, ap = lst["anchor"]
+            e = loop.entry(it[1])
+            dev = e["a"].device
+            h = entry_apply(ah.to(dev), h.to(dev), e["gs"], e["gm"], e["a"], e["b"])
+            pre_mix = ap.to(dev)  # every pass enters with the anchor's pre_mix
+        elif kind == "save":
+            lst["prev"] = h
+        elif kind == "loopcd":
+            h = loop_cd(h, lst["prev"].to(h.device), loop.omega)
+        return h, pre_mix
+
     def _enter(self, L: int, h, pre_mix, sh: "Shared"):
         """Move the stream to layer L's device: the residual, the mixing weights and whatever the
         Shared state points at (the source layer's caches, through their mirror there)."""
@@ -710,13 +730,24 @@ class Model:
         sh.topk, sh.candidates = topk.to(self.dev), (cand.to(self.dev) if cand is not None else None)
         h, pre_mix = h.to(self.dev), pre_mix.to(self.dev)
         main_hiddens = []
-        for L in range(src + 1, len(self.W.layers)):
+        loop = getattr(self, "loop", None)
+        n_layers = len(self.W.layers)
+        items = loop.plan(n_layers, src + 1) if loop else [("layer", L, 0) for L in range(src + 1, n_layers)]
+        lst = {}
+        for it in items:
+            if it[0] != "layer":
+                h, pre_mix = self._loop_op(it, h, pre_mix, lst)
+                continue
+            L = it[1]
+            if loop:
+                loop.set_pass(it[2])
             h, pre_mix = self._enter(L, h, pre_mix, sh)
             w = self.W.layers[L]
             if L in a.dspark_target_layer_ids:
                 main_hiddens.append(h.float().mean(dim=1))
             freqs = self.freqs_c if w.ratio else self.freqs_w
-            h, pre_mix = self.block(h, pre_mix, w, L, S, sh, self.c.win[L], freqs, True, self.store,
+            ring = loop.ring(L) if loop else self.c.win[L]
+            h, pre_mix = self.block(h, pre_mix, w, L, S, sh, ring, freqs, True, self.store,
                                     self.store.arena, a.n_routed_experts, win_lo=S)
             self._tap("h", L, h); self._tap("pre_mix", L, pre_mix)
         self.last_h, self.last_pre_mix = h, pre_mix
@@ -755,7 +786,17 @@ class Model:
         main_hiddens = []
         n_layers = len(self.W.layers)
         last = a.candidate_source_layer if encoder_only else n_layers - 1
-        for L in range(last + 1):
+        # the looped depth (engine/loop.py) only runs above the encoder: encoder_only never reaches layer 24
+        loop = getattr(self, "loop", None) if last == n_layers - 1 else None
+        items = loop.plan(n_layers) if loop else [("layer", L, 0) for L in range(last + 1)]
+        lst = {}
+        for it in items:
+            if it[0] != "layer":
+                h, pre_mix = self._loop_op(it, h, pre_mix, lst)
+                continue
+            L = it[1]
+            if loop:
+                loop.set_pass(it[2])
             h, pre_mix = self._enter(L, h, pre_mix, sh)
             w = self.W.layers[L]
             if L in self.W.engram:
@@ -769,7 +810,8 @@ class Model:
             if L in a.dspark_target_layer_ids:
                 main_hiddens.append(h.float().mean(dim=1))
             freqs = self.freqs_c if w.ratio else self.freqs_w
-            h, pre_mix = self.block(h, pre_mix, w, L, S, sh, self.c.win[L], freqs, prefill, self.store,
+            ring = loop.ring(L) if loop else self.c.win[L]
+            h, pre_mix = self.block(h, pre_mix, w, L, S, sh, ring, freqs, prefill, self.store,
                                     self.store.arena, a.n_routed_experts)
             self._tap("h", L, h); self._tap("pre_mix", L, pre_mix)
             if CHECK_FINITE:

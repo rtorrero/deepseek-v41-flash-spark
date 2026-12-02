@@ -93,6 +93,10 @@ class SM70Engine:
         stq_pack: str | None = None,
         layer_split: list[int] | None = None,
         swa_replay: bool = False,
+        loop_dir: str | None = None,
+        loop_depth: int = 2,
+        loop_omega: float = 0.3,
+        loop_zero: bool = False,
     ):
         """spec: load the DSpark drafter (its 3 x 128 experts on the last GPU, ~8 GB that the hot
         tier there gives up) so generate(decode="spec") can draft and verify blocks of 6.
@@ -104,7 +108,10 @@ class SM70Engine:
         swa_replay: prefill the prompt through the CED encoder only (layers 0..20, everything that writes global
         KV) and replay the decoder half once over the last `window_size` tokens (Decoder SWA Bounded Replay,
         tech report 3.2.2; NOTES.md S.2) -- engine/v41_engine.py's default. Exact for prompts of at most
-        window_size tokens, an approximation by construction beyond (v41_engine.verify_replay measures it)."""
+        window_size tokens, an approximation by construction beyond (v41_engine.verify_replay measures it).
+        loop_dir: a looped-depth adapter (jasontitus/dsv41-loop-eval, e.g. adapters/r4bp-000200): the core layers
+        24..35 run `loop_depth` times per token with its entry, LoRA and LoopCD (`loop_omega`); engine/loop.py.
+        Wraps the STQ trunk, so it needs stq_pack. loop_zero zeroes the adapter: the stock model, exactly."""
         self.model_dir = model_dir
         self.spec = spec
         self.prefill_chunk = prefill_chunk
@@ -198,6 +205,12 @@ class SM70Engine:
             )
         self.model = Model(self.W, store, self.caches, moe_fn=None)
         self.model.tier = self.tier
+        if loop_dir:
+            assert stq_pack, "the loop adapter wraps the STQ trunk banks: it needs --stq-pack"
+            from engine.loop import LoopAdapter
+
+            self.model.loop = LoopAdapter(loop_dir, self.W, self.caches, self.layer_dev, depth=loop_depth,
+                                          omega=loop_omega, zero=loop_zero, log=log)
         self.model.hash_state = make_hash_state(model_dir, self.tokenizer, max_seq, devices[0])
         self.tables = {
             L: EngramTable(model_dir, index, L, self.layer_dev[L]) for L in a.engram_layer_ids
@@ -404,6 +417,10 @@ def main() -> int:
     ap.add_argument("--layer-split", help="layers per device, e.g. 11,10,10,9 (default: even)")
     ap.add_argument("--swa-replay", action=argparse.BooleanOptionalAction, default=None,
                     help="CED encoder prefill + Decoder SWA Bounded Replay (default: on with --stq-pack)")
+    ap.add_argument("--loop", help="looped-depth adapter directory (e.g. .../adapters/r4bp-000200); needs --stq-pack")
+    ap.add_argument("--loop-depth", type=int, default=2, help="passes over the core layers 24..35 (default 2)")
+    ap.add_argument("--loop-cd", type=float, default=0.3, help="LoopCD omega before layer 36 (default 0.3; 0 = off)")
+    ap.add_argument("--loop-zero", action="store_true", help="zero the adapter: must reproduce the stock tokens")
     ap.add_argument("--prefill-chunk", type=int,
                     help="prompt tokens per prefill pass (default 512; 256 with --stq-pack --no-swa-replay: the "
                          "cards keep ~1-3 GiB free and a full 40-layer 512-token chunk of a 2k prompt ran out of memory "
@@ -427,6 +444,10 @@ def main() -> int:
         stq_pack=args.stq_pack,
         prefill_chunk=args.prefill_chunk or (256 if small else 512),
         swa_replay=bool(args.stq_pack) if args.swa_replay is None else args.swa_replay,
+        loop_dir=args.loop,
+        loop_depth=args.loop_depth,
+        loop_omega=args.loop_cd,
+        loop_zero=args.loop_zero,
         layer_split=[int(c) for c in args.layer_split.split(",")] if args.layer_split else None,
         spec=spec,
     )

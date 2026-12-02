@@ -138,6 +138,18 @@ class SM70Decoder:
         # after another, ~1.5 ms of kernels a layer; docs/stq-sm70.md). Set False to run the split path
         # anyway (A/B); a route trace needs the router ids on the host, so it also takes the split path.
         self.fuse = bool(getattr(tier, "all_gpu", False))
+        # Looped depth (engine/loop.py): the plan the step walks, and the per-token state the loop keeps --
+        # the anchor after layer 23 (on the first core layer's card) and s_{T-2} for LoopCD (on the last's).
+        self.loop = getattr(model, "loop", None)
+        if self.loop is not None:
+            c0, c1 = self.loop.core[0], self.loop.core[-1]
+            d0, d1 = self.layer_dev[c0], self.layer_dev[c1]
+            self.anchor_h = torch.zeros(T, a.hc_mult, a.dim, dtype=R.RDT, device=d0)
+            self.anchor_pre = torch.zeros(T, a.hc_mult, dtype=torch.float32, device=d0)
+            self.loop_prev = torch.zeros(T, a.hc_mult, a.dim, dtype=R.RDT, device=d1)
+            self.plan = self.loop.plan(a.n_layers)
+        else:
+            self.plan = [("layer", L, 0) for L in range(a.n_layers)]
         self.stats = {
             "steps": 0,
             "step_s": 0.0,
@@ -176,7 +188,7 @@ class SM70Decoder:
         qr = R.rmsnorm(R.dense(x, w.wq_a), w.q_norm, a.norm_eps)
         q = self._rope(R.dense(qr, w.wq_b).view(T, a.n_heads, a.head_dim), fq)
         kv = self._rope(R.rmsnorm(R.dense(x, w.wkv), w.kv_norm, a.norm_eps), fq)
-        ring = self.c.win[L]
+        ring = self.loop.ring(L) if self.loop is not None else self.c.win[L]
         wpos = pos[:, None] - st["win_off"][None, :]
         ring[pos % M.RING] = kv
         kv1 = ring[wpos.clamp_min(0) % M.RING]
@@ -393,6 +405,35 @@ class SM70Decoder:
                 buf[0].copy_(p[0])
                 buf[1].copy_(p[1])
 
+    def _item_dev(self, it) -> str:
+        if it[0] == "layer":
+            return self.layer_dev[it[1]]
+        if it[0] in ("anchor", "entry"):
+            return self.layer_dev[self.loop.core[0]]
+        return self.layer_dev[self.loop.core[-1]]  # save, loopcd
+
+    def _loop_op(self, it):
+        """A non-layer plan step on the current state (engine/loop.py); all on-device, capturable."""
+        from engine.loop import entry_apply, loop_cd
+
+        st = self.st[self._item_dev(it)]
+        kind = it[0]
+        if kind == "anchor":
+            self.anchor_h.copy_(st["h"])
+            self.anchor_pre.copy_(st["pre_mix"])
+        elif kind == "entry":
+            e = self.loop.entry(it[1])
+            st["h"].copy_(entry_apply(self.anchor_h, st["h"], e["gs"], e["gm"], e["a"], e["b"]))
+            st["pre_mix"].copy_(self.anchor_pre)  # every pass enters with the anchor's pre_mix
+        elif kind == "save":
+            self.loop_prev.copy_(st["h"])
+        elif kind == "loopcd":
+            st["h"].copy_(loop_cd(st["h"], self.loop_prev, self.loop.omega))
+
+    def _set_pass(self, it) -> None:
+        if self.loop is not None and it[0] == "layer":
+            self.loop.set_pass(it[2])
+
     def _run_eager_layer(self, L, sh, S_):
         """Warm-up / ungraphed path: the same calls the graphs capture, in the same order."""
         st = self.st[self.layer_dev[L]]
@@ -426,8 +467,10 @@ class SM70Decoder:
         sh = {"parity": parity, "src": None}
         per_layer = []
         prev = self.layer_dev[0]
-        for L in range(self.a.n_layers):
-            d = self.layer_dev[L]
+        for it in self.plan:
+            d = self._item_dev(it)
+            L = it[1] if it[0] == "layer" else None
+            self._set_pass(it)
             torch.cuda.set_device(d)
             if d != prev:
                 # the warm-up runs write the caches at st["pos"]: carry the step's position (and a
@@ -440,7 +483,8 @@ class SM70Decoder:
                 self.pools[(d,) + key] = torch.cuda.graph_pool_handle()
             pool = self.pools[(d,) + key]
             gs = []
-            for name, fn in parts:
+            item_parts = parts if L is not None else (("loop " + it[0], lambda _L, _sh, it=it: self._loop_op(it)),)
+            for name, fn in item_parts:
                 side = torch.cuda.Stream()
                 side.wait_stream(torch.cuda.current_stream())
                 with torch.cuda.stream(side):
@@ -451,7 +495,7 @@ class SM70Decoder:
                     with torch.cuda.graph(g, pool=pool, stream=self.cap_streams[d]):
                         fn(L, sh)
                 except Exception as e:
-                    raise RuntimeError(f"capture failed at layer {L} part {name}: {e}") from e
+                    raise RuntimeError(f"capture failed at {it} part {name}: {e}") from e
                 gs.append(g)
             per_layer.append(gs)
         last = self.layer_dev[-1]
@@ -502,25 +546,33 @@ class SM70Decoder:
         torch.cuda.set_device(d0)
         prev = d0
         t1 = time.perf_counter()
-        for L in range(a.n_layers):
-            d = self.layer_dev[L]
+        for i, it in enumerate(self.plan):
+            d = self._item_dev(it)
             if d != prev:
                 torch.cuda.set_device(d)
                 self._cross(prev, d)
                 prev = d
             st = self.st[d]
+            if it[0] != "layer":  # a loop step: one graph, no host part
+                if graphs is None:
+                    self._loop_op(it)
+                else:
+                    graphs[0][i][0].replay()
+                continue
+            L = it[1]
             if graphs is None:
+                self._set_pass(it)
                 self._run_eager_layer(L, sh, S_)
                 continue
             if fuse:
                 # B1/B2 leave the compressed caches alone, so the mirrors can follow the whole layer;
                 # their rows come from S_ on the host, which is why they stay outside the graph
-                graphs[0][L][0].replay()
+                graphs[0][i][0].replay()
                 if L in self.c.ckv:
                     self._sync_mirrors(L, S_)
                 self.stats["gpu_pairs"] += T * a.n_activated_experts
                 continue
-            gA, gB1, gB2 = graphs[0][L]
+            gA, gB1, gB2 = graphs[0][i]
             gA.replay()
             if L in self.c.ckv:
                 self._sync_mirrors(L, S_)

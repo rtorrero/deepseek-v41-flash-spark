@@ -344,6 +344,43 @@ duplicates. The draft itself is ~10 ms a step (eager, three cards).
 Memory: with the drafter on cuda:0/1 a long prompt's second 512-token prefill ran out of memory on cuda:1,
 so with DSpark the prefill chunk defaults to 256. DSpark stays off by default.
 
+## The looped depth (2026-12-02)
+
+`--loop <adapter dir>` (engine/loop.py) runs the article's stem loop: prelude 0..23, the core 24..35 `--loop-depth`
+times (default 2), LoopCD before layer 36 (`--loop-cd`, default 0.3), coda 36..39. Each pass p >= 1 enters with
+the adapter's WorkspaceEntry over the anchor (the state after layer 23) and the previous pass's output, and the
+anchor's pre_mix; the core LoRA (rank 16, scale 2, on wq_a/wq_b/wkv/wo_a in 8 groups/wo_b and the shared
+expert) is on from pass 1, the coda LoRA whenever depth > 1; each extra pass has its own 128-token window ring
+per core layer (the only per-pass state: layers 21..39 only read layer 20's compressed KV). The math is the kit's
+`vllm_loop/dsv41_loop/math_ops.py`, and the hook placement was checked line by line against its `plugin.py`
+(`run_looped_layers`, the attention / shared-expert hooks). `LoraLinear` wraps the STQ banks and v41_ref
+dispatches on `is_stq` as before, so the loop needs `--stq-pack`. One plan (`LoopAdapter.plan`) is walked by
+`Model.forward`, `Model.decoder_replay` and the graph decoder, which captures each pass's layers separately
+(the LoRA switch and the ring are read at capture) and the anchor / entry / save / LoopCD steps as graphs of
+their own.
+
+Measured with R4-B'@200 (trained on this STQ pack), greedy, 4x V100:
+
+* **Gate 0** (`--loop-zero`: entry gates and LoRA zeroed) reproduces the stock tokens exactly on the three
+  control prompts; 312 routed pairs a step = 52 layer passes x 6, as two core passes should.
+* **Speed**: 11.3-11.7 tok/s decode against 15.4-16.5 stock (+30 % layer passes); prefill unchanged in
+  practice (the loop only runs in the 128-token decoder replay).
+* **Answers** (`.prompts-quality.txt` + the 17 x 23 prompt, up to 600 tokens):
+
+| prompt | stock | loop, LoopCD 0.3 | loop, LoopCD 0 |
+|---|---|---|---|
+| Python Fibonacci | right | right (thinks in full sentences, 232 tokens vs 136) | right |
+| minimal HTML button page | right | right | right |
+| train 14:35 + 2 h 50 min | 17:25 | 17:25 | 17:25 |
+| photosynthesis, two Spanish sentences | right | **thinking loops, no answer in 600 tokens** | **same** |
+| 17 x 23 | 391 | 391 | -- |
+
+  The repetition does not come from LoopCD (it happens at omega 0 too). The article evaluated LiveCodeBench
+  only, at temperature 1.0; greedy decoding makes thinking loops more likely, and the adapter was trained
+  with 300 SFT steps on a code-heavy mix. Not measured yet: sampling at temperature 1.0, and the 33-problem
+  LiveCodeBench subset the article reports (57.6 % stock vs 75.8 % loop + LoopCD at 1.75 bits), which at
+  ~11 tok/s and up to 32K tokens a problem is several hours per arm.
+
 ## What is left
 
 1. **Fuse the glue of graph A.** Done: one graph per layer when nothing is cold (~1 %, see "Decode: one
@@ -353,8 +390,8 @@ so with DSpark the prefill chunk defaults to 256. DSpark stays off by default.
 2. **Fewer instructions per weight.** The routed GEMV for T > 1 should decode once per expert for every pair
    on it, as the trunk GEMV already does for its rows; for T = 1 the candidate is Volta's `mma.m8n8k4`
    (fp16 in, fp32 accumulate) in place of the conversions and FMAs. CUDA graphs remove the launch gaps.
-3. **The loop** (`R4-B'@200`): layers 24-35 twice with LoRA, the gated entry, LoopCD before layer 36 and a
-   separate 128-token SWA ring per pass (vllm_loop/DESIGN.md in the eval kit has the exact math).
+3. **The loop, evaluated**: sampling (temperature 1.0, as the article) and the kit's 33-problem LiveCodeBench
+   run (`bench_data/lcb_eval.py`), stock vs loop + LoopCD.
 
 ## How to run
 

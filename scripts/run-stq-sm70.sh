@@ -9,6 +9,7 @@ docker run --rm --name dsv41-stq --gpus all --ulimit memlock=-1 --user $(id -u):
   -v /mnt/12tb/models/DeepSeek-V4.1-Flash-1017:/mnt/12tb/models/DeepSeek-V4.1-Flash-1017:ro \
   -v /mnt/12tb/dsv41-loop/stq-1.75bpw:/mnt/12tb/dsv41-loop/stq-1.75bpw:ro \
   -v /home/rtorrero/models/DeepSeek-V4.1-Flash-1017-engram:/home/rtorrero/models/DeepSeek-V4.1-Flash-1017-engram:ro \
+  -v /mnt/12tb/dsv41-loop/kit:/mnt/12tb/dsv41-loop/kit:ro \
   --entrypoint python3 geesegeesegeese/sglang-v100:v100-qwen38-flash-next-v4 \
   engine/sm70_engine.py --model-dir /mnt/12tb/models/DeepSeek-V4.1-Flash-1017 \
   --stq-pack /mnt/12tb/dsv41-loop/stq-1.75bpw --layer-split 11,10,10,9 "$@" > $LOG 2>&1
