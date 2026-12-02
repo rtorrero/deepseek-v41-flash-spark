@@ -31,6 +31,7 @@
 #include <torch/extension.h>
 #include <c10/cuda/CUDAStream.h>
 #include <cuda_fp16.h>
+#include <mma.h>
 #include <stdint.h>
 
 namespace {
@@ -202,16 +203,19 @@ __global__ void __launch_bounds__(WARPS * 32) stq_gemv(
 // Prefill: the same GEMV, but one warp serves up to TT pairs of ONE expert (a work item: the expert's slot and
 // a run of `rows`, the pair indices routed to it), so the expert is decoded once for all of them instead of
 // once per pair. Whole K per warp (no split: a prefill chunk has hundreds of items to fill the card).
+// The caller buckets the items by size and launches each bucket with its own TT (1, 2, 4, 8, 16), so a warp
+// never does multiply-adds for rows it does not have: with 256-token chunks an expert gets ~4 pairs on average,
+// and a fixed TT = 8 spent about half its FMAs on padding (measured: 34.5 ms a layer at T=256).
 // part[proj, p, n] for every listed pair p, the layout stq_mid / stq_finish read with S = 1.
 // Grid (ceil(Q/WARPS), n_items, nproj).
 template <int TT>
 __global__ void __launch_bounds__(WARPS * 32) stq_gemv_rows(
     const half* __restrict__ xt, int P, const int* __restrict__ item_slot, const int* __restrict__ item_start,
     const int* __restrict__ item_n, const int* __restrict__ rows, Bank b0, Bank b1, int K, int N,
-    float* __restrict__ part) {
+    float* __restrict__ part, int item0) {
   const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
   const int Q = N >> 5, IT = K >> 4;
-  const int q = blockIdx.x * WARPS + warp, item = blockIdx.y, proj = blockIdx.z;
+  const int q = blockIdx.x * WARPS + warp, item = item0 + blockIdx.y, proj = blockIdx.z;
   if (q >= Q) return;
   const int slot = item_slot[item], r0 = item_start[item], cnt = item_n[item];
   const Bank& b = proj ? b1 : b0;
@@ -281,6 +285,111 @@ __global__ void __launch_bounds__(WARPS * 32) stq_gemv_rows(
       out[c0 + 8] = acc[1][t] * PAIR_SCALE;
       out[16 + c0] = acc[2][t] * PAIR_SCALE;
       out[24 + c0] = acc[3][t] * PAIR_SCALE;
+    }
+  }
+}
+
+// Prefill on the tensor cores. One CTA (4 warps) owns 64 output columns of ONE work item -- an expert and up
+// to MMA_ROWS of its pairs -- over the whole K. Per step of 32 K rows the four warps decode the step's 8 tiles
+// (two tile rows x two tile pairs, one unit each, with the GEMV's own tap/placement code) into shared memory as
+// fp16 true weights (half sum x 4096: O(1), never subnormal), the item's rows of xt are staged beside them, and
+// each warp multiplies its 16 columns for every 16-row block with Volta WMMA (fp16 in, fp32 accumulate). So an
+// expert is decoded once per item whatever its row count, and the multiply-adds leave the FMA units.
+// part[proj, p, n] for every listed pair p, as stq_gemv_rows. Grid (N/64, n_items, nproj), 128 threads.
+// MMA_RB 8 (128 rows) needed 168 registers a thread: 18.75 % occupancy (Nsight, T=256); 4 row blocks halve the
+// accumulators, and items past 64 rows simply split.
+constexpr int MMA_COLS = 64, MMA_KC = 32, MMA_RB = 4, MMA_ROWS = MMA_RB * 16;
+constexpr int WS_LD = MMA_COLS + 8, XS_LD = MMA_KC + 8;  // halves; WMMA wants a multiple of 8
+
+__global__ void __launch_bounds__(128) stq_mma_rows(
+    const half* __restrict__ xt, int P, const int* __restrict__ item_slot, const int* __restrict__ item_start,
+    const int* __restrict__ item_n, const int* __restrict__ rows, Bank b0, Bank b1, int K, int N,
+    float* __restrict__ part, int item0) {
+  using namespace nvcuda;
+  __shared__ __align__(32) half Ws[MMA_KC][WS_LD];
+  __shared__ __align__(32) half Xs[MMA_ROWS][XS_LD];
+  __shared__ __align__(32) float Cs[4][256];
+  __shared__ int prow[MMA_ROWS];
+  const int tid = threadIdx.x, lane = tid & 31, warp = tid >> 5;
+  const int cb = blockIdx.x, item = item0 + blockIdx.y, proj = blockIdx.z;
+  const int IT = K >> 4;
+  const int slot = item_slot[item], r0 = item_start[item], cnt = item_n[item];
+  const int nrb = (cnt + 15) >> 4;
+  const Bank& b = proj ? b1 : b0;
+  const int n = b.nhw[slot], wc = n >> 1;
+  const Row r = kPair1[(n - 24) >> 1];
+  const bool wide = n > 32;
+
+  // this warp's decode unit: tile row tr of the step, tile pair cb*2 + (warp & 1)
+  const int tr = warp >> 1, q = cb * 2 + (warp & 1);
+  int hi[8], lo[8], sh[8];
+  #pragma unroll
+  for (int h = 0; h < 2; ++h)
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      tap(n, 4 * lane + j, hi[h * 4 + j], lo[h * 4 + j], sh[h * 4 + j]);
+      hi[h * 4 + j] += h * wc;
+      lo[h * 4 + j] += h * wc;
+    }
+  const uint32_t* base = b.words + b.off[slot] + (size_t)q * IT * n;
+  const int rr0 = (lane & 3) * 2, cc0 = (warp & 1) * 32 + (lane >> 2);
+
+  for (int i = tid; i < MMA_ROWS; i += 128) prow[i] = i < cnt ? rows[r0 + i] : -1;
+  __syncthreads();
+
+  wmma::fragment<wmma::accumulator, 16, 16, 16, float> acc[MMA_RB];
+  #pragma unroll
+  for (int i = 0; i < MMA_RB; ++i) wmma::fill_fragment(acc[i], 0.f);
+
+  const half2 zero2 = __float2half2_rn(0.f);
+  for (int k0 = 0; k0 < K; k0 += MMA_KC) {
+    {  // decode tile row (k0/16 + tr) of tile pair q into Ws[tr*16 .. +16][(warp&1)*32 .. +32]
+      const uint32_t* st = base + (size_t)((k0 >> 4) + tr) * n;
+      const uint32_t w0 = lane < n ? __ldg(st + lane) : 0u;
+      const uint32_t w1 = (wide && lane + 32 < n) ? __ldg(st + 32 + lane) : 0u;
+      #pragma unroll
+      for (int m = 0; m < 8; ++m) {
+        const uint32_t whi = fetch(w0, w1, hi[m], wide), wlo = fetch(w0, w1, lo[m], wide);
+        const float2 w = decode_pair(__funnelshift_r(wlo, whi, sh[m]) & 0xFFFFu, r);
+        const int row = tr * 16 + rr0 + ((m & 1) ? 8 : 0);          // pairs 1,3: rows +8
+        const int col = cc0 + (m >> 2) * 16 + (((m >> 1) & 1) ? 8 : 0);  // tile m/4; pairs 2,3: cols +8
+        Ws[row][col] = __float2half(w.x * PAIR_SCALE);
+        Ws[row + 1][col] = __float2half(w.y * PAIR_SCALE);
+      }
+    }
+    // the item's rows of xt for this K step, zero rows past cnt
+    for (int i = tid; i < nrb * 16 * (MMA_KC / 2); i += 128) {
+      const int rw = i / (MMA_KC / 2), c2 = i % (MMA_KC / 2);
+      const int p = prow[rw];
+      reinterpret_cast<half2*>(&Xs[rw][0])[c2] =
+          p >= 0 ? __ldg(reinterpret_cast<const half2*>(xt + ((size_t)proj * P + p) * K + k0) + c2) : zero2;
+    }
+    __syncthreads();
+    #pragma unroll
+    for (int kk = 0; kk < MMA_KC; kk += 16) {
+      wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> bf;
+      wmma::load_matrix_sync(bf, &Ws[kk][warp * 16], WS_LD);
+      #pragma unroll
+      for (int rb = 0; rb < MMA_RB; ++rb) {
+        if (rb < nrb) {
+          wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> af;
+          wmma::load_matrix_sync(af, &Xs[rb * 16][kk], XS_LD);
+          wmma::mma_sync(acc[rb], af, bf, acc[rb]);
+        }
+      }
+    }
+    __syncthreads();
+  }
+  #pragma unroll
+  for (int rb = 0; rb < MMA_RB; ++rb) {
+    if (rb < nrb) {
+      wmma::store_matrix_sync(Cs[warp], acc[rb], 16, wmma::mem_row_major);
+      __syncwarp();
+      for (int e = lane; e < 256; e += 32) {
+        const int row = rb * 16 + (e >> 4);
+        if (row < cnt) part[((size_t)proj * P + prow[row]) * N + cb * MMA_COLS + warp * 16 + (e & 15)] = Cs[warp][e];
+      }
+      __syncwarp();
     }
   }
 }
@@ -403,14 +512,42 @@ void moe_decode_stq(torch::Tensor x, torch::Tensor slots, torch::Tensor wgt,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
-// Prefill-sized moe_decode_stq: the pairs are grouped by expert into work items (item_slot / item_start /
-// item_n over `rows`, at most ROWS_PER_ITEM pairs each, built by the caller from the routing), so each
-// expert is decoded once per item instead of once per pair. Same outputs and the same `parts` contract.
-// `part` [2 * P * max(I, D)] fp32 scratch.
-constexpr int ROWS_PER_ITEM = 8;
+// The largest FMA item (stq_gemv_rows<16>); items above it go to the tensor cores.
+constexpr int ROWS_PER_ITEM = 16;
 
+// Launch stq_gemv_rows over items [bounds[i], bounds[i+1]) with TT = 1, 2, 4, 8, 16 for i = 0..4, and the
+// tensor-core kernel over items [bounds[5], bounds[6]) (the experts with more than 16 pairs).
+static void launch_rows(const std::vector<int64_t>& bounds, const half* x, int P, const int* is, const int* i0,
+                        const int* in, const int* rw, const Bank& b0, const Bank& b1, int K, int N, int nproj,
+                        float* pt, cudaStream_t stream) {
+  const int nm = (int)(bounds[6] - bounds[5]);
+  if (nm > 0)
+    stq_mma_rows<<<dim3(N / MMA_COLS, nm, nproj), 128, 0, stream>>>(x, P, is, i0, in, rw, b0, b1, K, N, pt,
+                                                                     (int)bounds[5]);
+  for (int i = 0; i < 5; ++i) {
+    const int a = (int)bounds[i], n = (int)bounds[i + 1] - a;
+    if (n <= 0) continue;
+    const dim3 grid((N / 32 + WARPS - 1) / WARPS, n, nproj);
+    switch (i) {
+      case 0: stq_gemv_rows<1><<<grid, WARPS * 32, 0, stream>>>(x, P, is, i0, in, rw, b0, b1, K, N, pt, a); break;
+      case 1: stq_gemv_rows<2><<<grid, WARPS * 32, 0, stream>>>(x, P, is, i0, in, rw, b0, b1, K, N, pt, a); break;
+      case 2: stq_gemv_rows<4><<<grid, WARPS * 32, 0, stream>>>(x, P, is, i0, in, rw, b0, b1, K, N, pt, a); break;
+      case 3: stq_gemv_rows<8><<<grid, WARPS * 32, 0, stream>>>(x, P, is, i0, in, rw, b0, b1, K, N, pt, a); break;
+      default: stq_gemv_rows<16><<<grid, WARPS * 32, 0, stream>>>(x, P, is, i0, in, rw, b0, b1, K, N, pt, a); break;
+    }
+  }
+}
+
+// Prefill-sized moe_decode_stq: the pairs are grouped by expert into work items (item_slot / item_start /
+// item_n over `rows`, built by the caller from the routing), so each expert is decoded once per item instead
+// of once per pair. Items are sorted into seven ranges `bounds` delimits: five FMA buckets (stq_gemv_rows, TT
+// 1/2/4/8/16) and the tensor-core kernel for items of 17..MMA_ROWS pairs. With real text the routing is
+// concentrated: on a 2k-token document most of the FMA time went to experts with 16+ pairs, where the
+// multiply-adds, not the decode, dominate (docs/stq-sm70.md).
+// Same outputs and the same `parts` contract. `part` [2 * P * max(I, D)] fp32 scratch.
 void moe_prefill_stq(torch::Tensor x, torch::Tensor slots, torch::Tensor wgt,
                      torch::Tensor item_slot, torch::Tensor item_start, torch::Tensor item_n, torch::Tensor rows,
+                     std::vector<int64_t> bounds,
                      torch::Tensor gw, torch::Tensor goff, torch::Tensor gn, torch::Tensor gsuh, torch::Tensor gsvh,
                      torch::Tensor uw, torch::Tensor uoff, torch::Tensor un, torch::Tensor usuh, torch::Tensor usvh,
                      torch::Tensor dw, torch::Tensor doff, torch::Tensor dn, torch::Tensor dsuh, torch::Tensor dsvh,
@@ -419,6 +556,7 @@ void moe_prefill_stq(torch::Tensor x, torch::Tensor slots, torch::Tensor wgt,
   const int P = slots.numel(), ntok = x.size(0), D = x.size(1), I = gsvh.size(1), NI = item_slot.numel();
   TORCH_CHECK(x.scalar_type() == torch::kHalf && x.is_contiguous(), "x must be contiguous fp16");
   TORCH_CHECK(part.numel() >= 2 * (int64_t)P * std::max(I, D), "part scratch too small");
+  TORCH_CHECK(bounds.size() == 7 && bounds[6] == NI, "bounds: 7 item offsets (TT 1, 2, 4, 8, 16, tensor cores)");
   const Bank g = bank(gw, goff, gn, gsuh, gsvh), u = bank(uw, uoff, un, usuh, usvh), d = bank(dw, doff, dn, dsuh, dsvh);
   auto stream = at::cuda::getCurrentCUDAStream();
   const int* sl = slots.data_ptr<int>();
@@ -426,15 +564,10 @@ void moe_prefill_stq(torch::Tensor x, torch::Tensor slots, torch::Tensor wgt,
   const int *is = item_slot.data_ptr<int>(), *i0 = item_start.data_ptr<int>(), *in = item_n.data_ptr<int>();
   const int* rw = rows.data_ptr<int>();
   stq_rotate_in<<<dim3(D / HAD, P, 2), HAD, 0, stream>>>(hp(x), D, (int)topk, sl, P, g.suh, u.suh, D, hpm(xt));
-  if (NI > 0) {
-    stq_gemv_rows<ROWS_PER_ITEM><<<dim3((I / 32 + WARPS - 1) / WARPS, NI, 2), WARPS * 32, 0, stream>>>(
-        hp(xt), P, is, i0, in, rw, g, u, D, I, pt);
-  }
+  TORCH_CHECK(I % MMA_COLS == 0 && D % MMA_COLS == 0 && D % MMA_KC == 0 && I % MMA_KC == 0, "mma shapes");
+  if (NI > 0) launch_rows(bounds, hp(xt), P, is, i0, in, rw, g, u, D, I, 2, pt, stream);
   stq_mid<<<dim3(I / HAD, P), HAD, 0, stream>>>(pt, 1, sl, P, g.svh, u.svh, d.suh, I, (float)limit, hpm(xd));
-  if (NI > 0) {
-    stq_gemv_rows<ROWS_PER_ITEM><<<dim3((D / 32 + WARPS - 1) / WARPS, NI, 1), WARPS * 32, 0, stream>>>(
-        hp(xd), P, is, i0, in, rw, d, d, I, D, pt);
-  }
+  if (NI > 0) launch_rows(bounds, hp(xd), P, is, i0, in, rw, d, d, I, D, 1, pt, stream);
   stq_finish<<<dim3(D / HAD, P), HAD, 0, stream>>>(pt, 1, sl, wgt.data_ptr<float>(), P, (int)topk, ntok, d.svh, D,
                                                    parts.data_ptr<float>());
   C10_CUDA_KERNEL_LAUNCH_CHECK();

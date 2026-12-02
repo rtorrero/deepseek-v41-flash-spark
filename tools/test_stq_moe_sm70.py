@@ -190,7 +190,7 @@ def test_pack(pack, rng):
 
 def test_prefill(ex, rng, label):
     """[7] the grouped prefill path against the per-pair decode path, and its cost at prefill sizes."""
-    print(f"[7] prefill path (experts decoded once per 8 pairs), {label}")
+    print(f"[7] prefill path (each expert decoded once per item of its pairs), {label}")
     E = ex.gate.experts
     T = 96
     x = torch.randn((T, M.DIM), device=DEV).half()
@@ -200,27 +200,58 @@ def test_prefill(ex, rng, label):
     slots = torch.from_numpy(sl).to(DEV)
     wgt = torch.from_numpy(rng.uniform(0.05, 0.3, sl.shape).astype(np.float32)).to(DEV)
     ref = M.moe_forward_stq(x, slots, wgt, ex, splits=1).float()
-    got = M.moe_prefill_stq(x, slots, wgt, ex).float()
+    got = M.moe_prefill_stq(x, slots, wgt, ex, mma=False).float()
     r = float((got - ref).norm() / ref.norm())
-    check(torch.isfinite(got).all().item() and r < 1e-4, f"T={T}, top-6, a hot expert, a negative slot: "
-          f"rel {r:.1e} against the decode path")
-    for T in (256, 512):
-        x = torch.randn((T, M.DIM), device=DEV).half()
-        sl = torch.from_numpy(np.stack([rng.choice(E, 6, replace=False) for _ in range(T)]).astype(np.int32)).to(DEV)
-        w = torch.full(sl.shape, 1 / 6, device=DEV)
-        M.moe_prefill_stq(x, sl, w, ex)
+    check(torch.isfinite(got).all().item() and r < 1e-4, f"FMA buckets only, T={T}, top-6, a hot expert, a negative "
+          f"slot: rel {r:.1e} against the decode path")
+    got = M.moe_prefill_stq(x, slots, wgt, ex, mma=True).float()
+    r = float((got - ref).norm() / ref.norm())
+    check(torch.isfinite(got).all().item() and r < 1e-3, f"FMA buckets + tensor cores (hot expert), same routing: rel {r:.1e} "
+          f"against the decode path")
+    sl2 = sl.copy()
+    sl2[:, 1] = sl2[0, 1]             # an expert with 96 pairs: one item, six 16-row blocks
+    s2 = torch.from_numpy(sl2).to(DEV)
+    ref2 = M.moe_forward_stq(x, s2, wgt, ex, splits=1).float()
+    got2 = M.moe_prefill_stq(x, s2, wgt, ex, mma=True).float()
+    r2 = float((got2 - ref2).norm() / ref2.norm())
+    check(r2 < 1e-3, f"an expert with 96 pairs (items of 64 + 32 on the tensor cores): rel {r2:.1e}")
+    # concentrated routing, as real text gives: a few experts take most pairs
+    T2 = 256
+    x2 = torch.randn((T2, M.DIM), device=DEV).half()
+    hot = rng.choice(E, 24, replace=False)
+    sl3 = np.stack([rng.choice(hot, 6, replace=False) if t % 4 else rng.choice(E, 6, replace=False)
+                    for t in range(T2)]).astype(np.int32)
+    s3 = torch.from_numpy(sl3).to(DEV)
+    w3 = torch.full(sl3.shape, 1 / 6, device=DEV)
+    for mma in (False, True):
+        M.moe_prefill_stq(x2, s3, w3, ex, mma=mma)
         torch.cuda.synchronize()
         t0 = time.perf_counter()
         for _ in range(3):
-            M.moe_prefill_stq(x, sl, w, ex)
+            M.moe_prefill_stq(x2, s3, w3, ex, mma=mma)
         torch.cuda.synchronize()
-        ms = (time.perf_counter() - t0) / 3 * 1e3
+        print(f"      concentrated routing (3/4 of tokens on 24 experts), T={T2}, "
+              f"{'with' if mma else 'without'} tensor cores: {(time.perf_counter() - t0) / 3 * 1e3:.1f} ms", flush=True)
+    for T in (64, 256, 512, 1024):
+        x = torch.randn((T, M.DIM), device=DEV).half()
+        sl = torch.from_numpy(np.stack([rng.choice(E, 6, replace=False) for _ in range(T)]).astype(np.int32)).to(DEV)
+        w = torch.full(sl.shape, 1 / 6, device=DEV)
+        res = {}
+        for mma in (False, True):
+            M.moe_prefill_stq(x, sl, w, ex, mma=mma)
+            torch.cuda.synchronize()
+            t0 = time.perf_counter()
+            for _ in range(3):
+                M.moe_prefill_stq(x, sl, w, ex, mma=mma)
+            torch.cuda.synchronize()
+            res[mma] = (time.perf_counter() - t0) / 3 * 1e3
+        ms = res[True]
         t1 = time.perf_counter()
         M.moe_forward_stq(x, sl, w, ex, splits=1)
         torch.cuda.synchronize()
         old = (time.perf_counter() - t1) * 1e3
-        print(f"      T={T}: {ms:.1f} ms per layer ({T / ms * 1e3:.0f} tok/s for the routed experts of one layer); "
-              f"per-pair path {old:.1f} ms", flush=True)
+        print(f"      uniform routing, T={T}: with tensor cores {ms:.1f} ms per layer; FMA buckets only "
+              f"{res[False]:.1f} ms; per-pair path {old:.1f} ms", flush=True)
 
 
 def bench(ex, rng, label):

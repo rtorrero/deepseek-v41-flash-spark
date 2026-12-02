@@ -129,7 +129,9 @@ def moe_forward_stq(x: torch.Tensor, slots: torch.Tensor, weights: torch.Tensor,
     return parts.view(K, T, D).sum(dim=0).to(torch.float16)
 
 
-ROWS_PER_ITEM = 8  # stq_moe_sm70_cuda.cu ROWS_PER_ITEM: pairs one warp serves per decode of an expert
+ROWS_PER_ITEM = 16  # stq_moe_sm70_cuda.cu ROWS_PER_ITEM: pairs one warp serves per decode of an expert
+TT_BUCKETS = (1, 2, 4, 8, 16)  # the stq_gemv_rows instantiations; an item runs in the smallest that holds it
+MMA_ROWS = 64      # stq_moe_sm70_cuda.cu MMA_ROWS: pairs one tensor-core CTA serves per decode
 
 
 def prefill_items(slots_flat: np.ndarray, per: int = ROWS_PER_ITEM):
@@ -150,22 +152,37 @@ def prefill_items(slots_flat: np.ndarray, per: int = ROWS_PER_ITEM):
             item_n.astype(np.int32))
 
 
+def bucket_items(item_slot, item_start, item_n):
+    """Sort the items into launch_rows' seven ranges: the FMA buckets TT 1, 2, 4, 8, 16 (the smallest that
+    holds the item) and the tensor-core kernel for items of more than 16 pairs (there are none unless the
+    caller cut items larger than 16). Returns the sorted arrays and the 7 offsets."""
+    b = np.searchsorted(np.array(TT_BUCKETS), item_n)          # 0..4: n <= TT_BUCKETS[b]; 5: n > 16
+    o = np.argsort(b, kind="stable")
+    bounds = np.searchsorted(b[o], np.arange(len(TT_BUCKETS) + 2)).tolist()
+    return item_slot[o], item_start[o], item_n[o], bounds
+
+
 def moe_prefill_stq(x: torch.Tensor, slots: torch.Tensor, weights: torch.Tensor, ex: StqExperts,
-                    swiglu_limit: float = 10.0, return_parts: bool = False):
-    """`moe_forward_stq` for prefill-sized calls: each expert is decoded once per ROWS_PER_ITEM of its pairs
-    instead of once per pair. Reads the routing on the host to group it (a sync), so never in a graph."""
+                    swiglu_limit: float = 10.0, return_parts: bool = False, mma: bool = True):
+    """`moe_forward_stq` for prefill-sized calls: each expert is decoded once per item of its pairs instead of
+    once per pair. Items of up to 16 pairs run on the FMA units (TT buckets); with `mma`, experts with more
+    pairs run in items of up to MMA_ROWS on the tensor cores (else in FMA items of 16).
+    Reads the routing on the host to group it (a sync), so never in a graph."""
     assert x.dtype == torch.float16 and x.is_contiguous() and x.shape[1] == ex.gate.d_in
     T, K = slots.shape
     P = T * K
     sl = slots.reshape(-1).to(torch.int32).contiguous()
     wg = weights.reshape(-1).float().contiguous()
-    rows, islot, istart, inum = (torch.from_numpy(a).to(x.device) for a in prefill_items(sl.cpu().numpy()))
+    rows, islot, istart, inum = prefill_items(sl.cpu().numpy(), MMA_ROWS if mma else ROWS_PER_ITEM)
+    islot, istart, inum, bounds = bucket_items(islot, istart, inum)
+    rows, islot, istart, inum = (torch.from_numpy(np.ascontiguousarray(a)).to(x.device)
+                                 for a in (rows, islot, istart, inum))
     D, I = ex.gate.d_in, ex.gate.d_out
     xt = torch.empty((2, P, D), dtype=torch.float16, device=x.device)
     xd = torch.empty((P, I), dtype=torch.float16, device=x.device)
     part = torch.empty(2 * P * max(I, D), dtype=torch.float32, device=x.device)
     parts = torch.empty((K * T, D), dtype=torch.float32, device=x.device)
-    ext().moe_prefill_stq(x, sl, wg, islot, istart, inum, rows, *ex.gate.args(), *ex.up.args(), *ex.down.args(),
+    ext().moe_prefill_stq(x, sl, wg, islot, istart, inum, rows, bounds, *ex.gate.args(), *ex.up.args(), *ex.down.args(),
                           xt, xd, part, parts, K, float(swiglu_limit))
     if return_parts:
         return parts

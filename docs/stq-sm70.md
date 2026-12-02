@@ -222,12 +222,39 @@ expert GEMV 68 %, the attention's copies and concatenations 15 %, cuBLAS (the tr
 fp32 GEMMs) 11 %, the other STQ kernels 5 %. Short prompts stay at ~60 tok/s: a 45-token chunk still decodes
 most experts once. The control answers are token for token those of the first integration.
 
+### Prefill on the tensor cores, and what they do not fix (2026-12-02)
+
+`stq_mma_rows`: one CTA decodes a 32 x 64 block of an expert into shared memory per step (fp16 true weights)
+and multiplies it with every row of the item via Volta WMMA (fp16 in, fp32 accumulate). Correct (rel 1-2e-4
+against the per-pair path). What the measurements said, in order:
+
+* **Alone, it lost.** With 128-row items it needed 168 registers a thread (occupancy 18.75 %) and Nsight
+  counted 550 M shared-load bank conflicts; with uniform routing at T=256 it took 60 ms a layer against 35 for
+  the FMA kernel. At 256-token chunks an expert gets ~4 pairs on average, so the multiply-adds are a small
+  part of the work and the decode of the ~300 touched experts dominates; the tensor cores only won from
+  T=1024 (79.5 against 82.2 ms), and 1024-token chunks do not fit in memory.
+* **The FMA kernel wasted work on small items.** A fixed TT = 8 computed eight rows for experts with two or
+  three. The items are now sorted into buckets and each runs `stq_gemv_rows<TT>` with TT = 1, 2, 4, 8 or 16:
+  T=256 27.0 ms a layer (from 34.5), T=64 11.2 (from 21.9).
+* **Real text routes unevenly.** On a 2k-token document the 16-row bucket took 62 % of the expert time: a
+  few experts get most of the pairs, and for them the multiply-adds do dominate. So the two are combined:
+  items of up to 16 pairs on the FMA buckets, experts with more on the tensor cores (64-row items, 4 row
+  blocks: fewer registers). Synthetic concentrated routing (3/4 of the tokens on 24 experts), T=256: 25.8 ms
+  a layer without the tensor cores, 17.4 with; uniform routing is unchanged.
+
+In the engine, the same 2,048-token prompt: **175 tok/s** (11.7 s; 147 before these changes, ~57 at the
+first integration). GPU time: routed experts 6.2 s (FMA buckets 4.6, tensor cores 1.7), the engine's
+attention copies 1.8 s, cuBLAS 1.4 s (of which ~0.85 s the engine's own fp32 GEMMs), trunk dequant 0.33 s.
+The control answers are right; the Fibonacci one now thinks in slightly different words (the tensor cores
+round differently) and writes the same code.
+
+What would move prefill further, none of it measured: larger chunks for the routed experts (the decode of the
+touched experts is a fixed cost per chunk; the attention's memory is what holds chunks at 256), running the
+chunks through layers 0-20 as a pipeline over cuda:0 and cuda:1 (today one card works while the other waits),
+and fewer instructions per decoded weight.
+
 ## What is left
 
-0. **Tensor cores for the prefill experts.** `stq_gemv_rows` does its multiply-adds on the FMA units, 8 rows
-   per decode. Decoding each tile into shared memory and multiplying there with Volta's `mma.m8n8k4` / WMMA
-   would make a chunk cost about one decode of every touched expert -- on the kernel numbers, several
-   hundred to ~1,000 tok/s; not measured yet.
 1. **One graph per layer (or per device) when nothing is cold.** No host round trip, no event wait per
    layer; on the kernel estimate that is the largest single step from ~15 towards ~25-30 tok/s.
 2. **Fewer instructions per weight.** The routed GEMV for T > 1 should decode once per expert for every pair
