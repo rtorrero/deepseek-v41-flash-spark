@@ -137,6 +137,26 @@ def main():
         G._swiglu[(3 * T,)](g, u, out, g.numel(), 10.0, BN=1024, CLAMP=True)
         gf, uf = g.float().clamp(max=10.0), u.float().clamp(-10.0, 10.0)
         check("swiglu", out, (F.silu(gf) * uf).half(), 2e-3)
+        # the MoE output: routed parts summed and rounded to fp16, plus the shared expert, in fp32
+        K = 6
+        parts = torch.randn(K * T, D, device=dev) * 20
+        shared = (torch.randn(T, D, device=dev) * 20).half()
+        out = torch.empty(T, D, device=dev)
+        refm = parts.view(K, T, D).sum(dim=0).to(torch.float16).float() + shared.float()
+        check("moe_combine", G.moe_combine(parts, shared, out), refm, 1e-3)
+        # the indexer's top-k, sorted, past compress_lens masked
+        N = 512
+        for clen_v in (300, 4000):
+            sc = torch.randn(T, 8193, device=dev)
+            top = sc.topk(N, dim=-1, sorted=False).indices
+            clen = torch.full((T,), clen_v, dtype=torch.long, device=dev)
+            srt = top.sort(dim=-1).values
+            want = torch.where(srt < clen[:, None], srt, torch.full_like(srt, -1))
+            got = G.sorted_topk_(top, clen, torch.empty_like(top))
+            same = bool((got == want).all())
+            print(f"  {'ok ' if same else 'BAD'} sorted_topk_ identical (compress_lens {clen_v})  {same}")
+            if not same:
+                FAILS.append(f"sorted_topk_ {clen_v}")
     print("FAIL: " + ", ".join(FAILS) if FAILS else "all ok")
     return 1 if FAILS else 0
 

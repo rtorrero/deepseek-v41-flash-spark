@@ -51,9 +51,14 @@ class StqLinear:
         # The head's dense copy would be 1.3 GB on a nearly full card, and prefill only asks it for the last
         # rows: it keeps the GEMV. Every other bank's is at most 84 MB.
         self.dense_prefill = self.groups * self.d_in * self.d_out * 2 <= 256 * 2**20
-        # K split: enough warps to fill 80 SMs when the output is narrow (wkv: 16 tile pairs).
+        # K split: enough warps to fill 80 SMs when the output is narrow (wkv: 16 tile pairs): the power of two
+        # nearest below 4096 warps a call, at least 4 K steps a warp. The cap used to be 8, which left wq_a (40
+        # tile pairs) and wkv (16) at 320 and 128 warps. tools/trunk_sweep.py on layer 30 in graphs (2026-12-03,
+        # with the n = 64 GEMV): the layer's 8 linears 262 -> 256 us at T = 1 (best S per linear: 244) and
+        # 542 -> 517 us at T = 7, against cap 8's 346 / 661 with the generic GEMV.
         q = self.groups * self.d_out // 32
-        self.splits = splits or max(1, min(8, 2048 // max(q, 1)))
+        s = max(1, min(64, 4096 // max(q, 1), self.d_in // 64))
+        self.splits = splits or 1 << (s.bit_length() - 1)
 
     @staticmethod
     def from_pack(st, base: str, device, window: int = stq_spec1.WINDOW) -> "StqLinear":

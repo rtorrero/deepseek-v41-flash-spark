@@ -102,6 +102,88 @@ __device__ __forceinline__ uint32_t fetch(uint32_t w0, uint32_t w1, int i, bool 
   return i < 32 ? a : b;
 }
 
+// Lane l's four windows in a tile, from two words. Pair t = 4l + j's window ends at stream bit
+// l*n/2 + c_j (+ 16n, one lap up) with c_j = ((j+1)*n) >> 3: the lane's part is the same for all four, so they
+// lie in the 16 + n/2 - c_0 bits from the first one's start, <= 32 for n <= 42 (the pack's rates are 24, 26, 32
+// and 40). R = the top 32 bits of (word a0 : word a1) << o then holds all four, window j = (R >> rs[j]) & 0xFFFF.
+// Per tile that is 2 shuffles and a funnel shift instead of tap()'s 8 shuffles (16 and 8 selects at n > 32).
+// An earlier try (docs/stq-sm70.md) cut windows out of 2-3 words with per-lane selects and lost; here the
+// lane-dependent part is all in a0/a1/o, computed once, and the per-pair work is a shift and a mask as before.
+constexpr int FAST_MAX_N = 42;
+struct Taps {
+  int a0, a1, o, rs[4];
+};
+__device__ __forceinline__ Taps lane_taps(int n, int lane) {
+  Taps tp;
+  const int wc = n >> 1, c0 = n >> 3;
+  const int s = lane * wc + 16 * n + c0 - 16;  // the first window's first stream bit
+  tp.a0 = (s >> 5) % wc;
+  tp.a1 = (tp.a0 + 1) % wc;
+  tp.o = s & 31;
+  #pragma unroll
+  for (int j = 0; j < 4; ++j) tp.rs[j] = 32 - ((((j + 1) * n) >> 3) - c0 + 16);
+  return tp;
+}
+
+// A lane's decoder for one expert. step(st, lane, use) loads step st's two tiles and hands each of the lane's 8
+// pairs to use(m, w): m = tile * 4 + j, w the pair's two half sums without the x4096, in the tensor-core fragment
+// order (j = 0, 2: rows r0, r0+1; j = 1, 3: rows r0+8, r0+9; j = 0, 1: column l/4; j = 2, 3: column l/4 + 8).
+// Every kernel runs its loop once per decoder type under a warp-uniform branch on n (one expert per warp), so
+// only one decoder's registers are live at a time.
+struct FastDec {  // n <= FAST_MAX_N
+  Taps tp;
+  int wc;
+  Row r;
+  __device__ __forceinline__ FastDec(int n, int lane, const Row& row) : tp(lane_taps(n, lane)), wc(n >> 1), r(row) {}
+  template <typename F>
+  __device__ __forceinline__ void step(const uint32_t* __restrict__ st, int lane, F&& use) const {
+    // tile h's wc words one per lane in wv[h]: a tile never needs the other register (no select at n = 40)
+    const uint32_t wv[2] = {lane < wc ? __ldg(st + lane) : 0u, lane < wc ? __ldg(st + wc + lane) : 0u};
+    #pragma unroll
+    for (int h = 0; h < 2; ++h) {
+      const uint32_t A = __shfl_sync(FULL, wv[h], tp.a0), B = __shfl_sync(FULL, wv[h], tp.a1);
+      const uint32_t R = __funnelshift_l(B, A, tp.o);
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) use(h * 4 + j, decode_pair((R >> tp.rs[j]) & 0xFFFFu, r));
+    }
+  }
+};
+struct TapDec {  // any rate: two shuffles per pair (four and two selects when n > 32)
+  int hi[8], lo[8], sh[8];
+  int n;
+  bool wide;
+  Row r;
+  __device__ __forceinline__ TapDec(int n_, int lane, const Row& row) : n(n_), wide(n_ > 32), r(row) {
+    const int wc = n >> 1;
+    #pragma unroll
+    for (int h = 0; h < 2; ++h)
+      #pragma unroll
+      for (int j = 0; j < 4; ++j) {
+        tap(n, 4 * lane + j, hi[h * 4 + j], lo[h * 4 + j], sh[h * 4 + j]);
+        hi[h * 4 + j] += h * wc;
+        lo[h * 4 + j] += h * wc;
+      }
+  }
+  template <typename F>
+  __device__ __forceinline__ void step(const uint32_t* __restrict__ st, int lane, F&& use) const {
+    const uint32_t w0 = lane < n ? __ldg(st + lane) : 0u;
+    const uint32_t w1 = (wide && lane + 32 < n) ? __ldg(st + 32 + lane) : 0u;
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      const uint32_t whi = fetch(w0, w1, hi[m], wide), wlo = fetch(w0, w1, lo[m], wide);
+      use(m, decode_pair(__funnelshift_r(wlo, whi, sh[m]) & 0xFFFFu, r));
+    }
+  }
+};
+
+// Runs body(decoder) with the decoder for rate n.
+template <typename B>
+__device__ __forceinline__ void with_decoder(int n, int lane, B&& body) {
+  const Row r = kPair1[(n - 24) >> 1];
+  if (n <= FAST_MAX_N) body(FastDec(n, lane, r));
+  else body(TapDec(n, lane, r));
+}
+
 // In-place natural-order Walsh-Hadamard over the block's 128 threads, scaled 1/sqrt(128).
 __device__ __forceinline__ float fwht128(float v, float* s) {
   const int i = threadIdx.x;
@@ -143,48 +225,31 @@ __global__ void __launch_bounds__(WARPS * 32) stq_gemv(
   const int slot = slots[p];
   if (q >= Q || slot < 0) return;
   const Bank& b = proj ? b1 : b0;
-  const int n = b.nhw[slot], wc = n >> 1;
-  const Row r = kPair1[(n - 24) >> 1];
-  const bool wide = n > 32;  // a step's n words need a second register per lane
+  const int n = b.nhw[slot];
 
   // What bounds this loop, measured with Nsight Compute on a V100-PCIE (layer 0 of the pack, T=1, S=8):
   // INSTRUCTIONS. 52.5 M executed, IPC 2.9 of 4, memory at 32 % of peak, 37.5 % occupancy (registers).
-  // Three changes were tried against this version on the same slots, and each made it slower:
+  // Three changes were tried against the TapDec version on the same slots, and each made it slower:
   //   * 4-6 shuffles per step instead of 16 (each lane cutting its windows out of 2-3 adjacent words):
   //     the per-lane selects cost more than the shuffles saved (call 0.33 -> 0.44 ms);
   //   * loading step it+1 while step it decodes: 243 -> 284 us of GEMV (more registers, no latency to hide);
   //   * capping registers for 6/8/10 blocks per SM: 291 / 304 / 320 us.
-  // The way down is fewer instructions per weight, not more warps (see docs/stq-sm70.md).
-  int hi[8], lo[8], sh[8];
-  #pragma unroll
-  for (int h = 0; h < 2; ++h)
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      tap(n, 4 * lane + j, hi[h * 4 + j], lo[h * 4 + j], sh[h * 4 + j]);
-      hi[h * 4 + j] += h * wc;
-      lo[h * 4 + j] += h * wc;
-    }
-
+  // The way down is fewer instructions per weight, not more warps (see docs/stq-sm70.md). FastDec is that.
   const int it0 = (IT * s) / S, it1 = (IT * (s + 1)) / S;
   const uint32_t* base = b.words + b.off[slot] + (size_t)q * IT * n;
   const half* x = xt + ((size_t)proj * P + p) * K + (lane & 3) * 2;
   float acc[4] = {0.f, 0.f, 0.f, 0.f};
-  for (int it = it0; it < it1; ++it) {
-    const uint32_t* st = base + (size_t)it * n;
-    const uint32_t w0 = lane < n ? __ldg(st + lane) : 0u;
-    const uint32_t w1 = (wide && lane + 32 < n) ? __ldg(st + 32 + lane) : 0u;
-    const float2 fa = __half22float2(__ldg(reinterpret_cast<const half2*>(x + it * 16)));
-    const float2 fb = __half22float2(__ldg(reinterpret_cast<const half2*>(x + it * 16 + 8)));
-    #pragma unroll
-    for (int m = 0; m < 8; ++m) {
-      const uint32_t whi = fetch(w0, w1, hi[m], wide), wlo = fetch(w0, w1, lo[m], wide);
-      const uint32_t cw = __funnelshift_r(wlo, whi, sh[m]) & 0xFFFFu;
-      const float2 w = decode_pair(cw, r);
-      const float2 xv = (m & 1) ? fb : fa;  // pairs 0,2: rows r0, r0+1; pairs 1,3: rows r0+8, r0+9
-      float& a = acc[(m >> 2) * 2 + ((m >> 1) & 1)];  // tile m/4, column l/4 (pairs 0,1) or l/4+8 (2,3)
-      a = fmaf(w.x, xv.x, fmaf(w.y, xv.y, a));
+  with_decoder(n, lane, [&](const auto& dec) {
+    for (int it = it0; it < it1; ++it) {
+      const float2 fa = __half22float2(__ldg(reinterpret_cast<const half2*>(x + it * 16)));
+      const float2 fb = __half22float2(__ldg(reinterpret_cast<const half2*>(x + it * 16 + 8)));
+      dec.step(base + (size_t)it * n, lane, [&](int m, float2 w) {
+        const float2 xv = (m & 1) ? fb : fa;  // pairs 0,2: rows r0, r0+1; pairs 1,3: rows r0+8, r0+9
+        float& a = acc[(m >> 2) * 2 + ((m >> 1) & 1)];  // tile m/4, column l/4 (pairs 0,1) or l/4+8 (2,3)
+        a = fmaf(w.x, xv.x, fmaf(w.y, xv.y, a));
+      });
     }
-  }
+  });
   #pragma unroll
   for (int i = 0; i < 4; ++i) {
     acc[i] += __shfl_xor_sync(FULL, acc[i], 1);
@@ -219,19 +284,7 @@ __global__ void __launch_bounds__(WARPS * 32) stq_gemv_rows(
   if (q >= Q) return;
   const int slot = item_slot[item], r0 = item_start[item], cnt = item_n[item];
   const Bank& b = proj ? b1 : b0;
-  const int n = b.nhw[slot], wc = n >> 1;
-  const Row r = kPair1[(n - 24) >> 1];
-  const bool wide = n > 32;
-
-  int hi[8], lo[8], sh[8];
-  #pragma unroll
-  for (int h = 0; h < 2; ++h)
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      tap(n, 4 * lane + j, hi[h * 4 + j], lo[h * 4 + j], sh[h * 4 + j]);
-      hi[h * 4 + j] += h * wc;
-      lo[h * 4 + j] += h * wc;
-    }
+  const int n = b.nhw[slot];
 
   const uint32_t* base = b.words + b.off[slot] + (size_t)q * IT * n;
   const half* x[TT];
@@ -246,28 +299,24 @@ __global__ void __launch_bounds__(WARPS * 32) stq_gemv_rows(
   for (int i = 0; i < 4; ++i)
     #pragma unroll
     for (int t = 0; t < TT; ++t) acc[i][t] = 0.f;
-  for (int it = 0; it < IT; ++it) {
-    const uint32_t* st = base + (size_t)it * n;
-    const uint32_t w0 = lane < n ? __ldg(st + lane) : 0u;
-    const uint32_t w1 = (wide && lane + 32 < n) ? __ldg(st + 32 + lane) : 0u;
-    float2 fa[TT], fb[TT];
-    #pragma unroll
-    for (int t = 0; t < TT; ++t) {
-      fa[t] = __half22float2(__ldg(reinterpret_cast<const half2*>(x[t] + it * 16)));
-      fb[t] = __half22float2(__ldg(reinterpret_cast<const half2*>(x[t] + it * 16 + 8)));
-    }
-    #pragma unroll
-    for (int m = 0; m < 8; ++m) {
-      const uint32_t whi = fetch(w0, w1, hi[m], wide), wlo = fetch(w0, w1, lo[m], wide);
-      const float2 w = decode_pair(__funnelshift_r(wlo, whi, sh[m]) & 0xFFFFu, r);
-      float* a = acc[(m >> 2) * 2 + ((m >> 1) & 1)];
+  with_decoder(n, lane, [&](const auto& dec) {
+    for (int it = 0; it < IT; ++it) {
+      float2 fa[TT], fb[TT];
       #pragma unroll
       for (int t = 0; t < TT; ++t) {
-        const float2 xv = (m & 1) ? fb[t] : fa[t];
-        a[t] = fmaf(w.x, xv.x, fmaf(w.y, xv.y, a[t]));
+        fa[t] = __half22float2(__ldg(reinterpret_cast<const half2*>(x[t] + it * 16)));
+        fb[t] = __half22float2(__ldg(reinterpret_cast<const half2*>(x[t] + it * 16 + 8)));
       }
+      dec.step(base + (size_t)it * n, lane, [&](int m, float2 w) {
+        float* a = acc[(m >> 2) * 2 + ((m >> 1) & 1)];
+        #pragma unroll
+        for (int t = 0; t < TT; ++t) {
+          const float2 xv = (m & 1) ? fb[t] : fa[t];
+          a[t] = fmaf(w.x, xv.x, fmaf(w.y, xv.y, a[t]));
+        }
+      });
     }
-  }
+  });
   #pragma unroll
   for (int i = 0; i < 4; ++i)
     #pragma unroll
@@ -316,21 +365,10 @@ __global__ void __launch_bounds__(128) stq_mma_rows(
   const int slot = item_slot[item], r0 = item_start[item], cnt = item_n[item];
   const int nrb = (cnt + 15) >> 4;
   const Bank& b = proj ? b1 : b0;
-  const int n = b.nhw[slot], wc = n >> 1;
-  const Row r = kPair1[(n - 24) >> 1];
-  const bool wide = n > 32;
+  const int n = b.nhw[slot];
 
   // this warp's decode unit: tile row tr of the step, tile pair cb*2 + (warp & 1)
   const int tr = warp >> 1, q = cb * 2 + (warp & 1);
-  int hi[8], lo[8], sh[8];
-  #pragma unroll
-  for (int h = 0; h < 2; ++h)
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      tap(n, 4 * lane + j, hi[h * 4 + j], lo[h * 4 + j], sh[h * 4 + j]);
-      hi[h * 4 + j] += h * wc;
-      lo[h * 4 + j] += h * wc;
-    }
   const uint32_t* base = b.words + b.off[slot] + (size_t)q * IT * n;
   const int rr0 = (lane & 3) * 2, cc0 = (warp & 1) * 32 + (lane >> 2);
 
@@ -342,44 +380,40 @@ __global__ void __launch_bounds__(128) stq_mma_rows(
   for (int i = 0; i < MMA_RB; ++i) wmma::fill_fragment(acc[i], 0.f);
 
   const half2 zero2 = __float2half2_rn(0.f);
-  for (int k0 = 0; k0 < K; k0 += MMA_KC) {
-    {  // decode tile row (k0/16 + tr) of tile pair q into Ws[tr*16 .. +16][(warp&1)*32 .. +32]
-      const uint32_t* st = base + (size_t)((k0 >> 4) + tr) * n;
-      const uint32_t w0 = lane < n ? __ldg(st + lane) : 0u;
-      const uint32_t w1 = (wide && lane + 32 < n) ? __ldg(st + 32 + lane) : 0u;
-      #pragma unroll
-      for (int m = 0; m < 8; ++m) {
-        const uint32_t whi = fetch(w0, w1, hi[m], wide), wlo = fetch(w0, w1, lo[m], wide);
-        const float2 w = decode_pair(__funnelshift_r(wlo, whi, sh[m]) & 0xFFFFu, r);
+  // n is the block's item's, so the decoder branch is block-uniform and the __syncthreads inside are safe
+  with_decoder(n, lane, [&](const auto& dec) {
+    for (int k0 = 0; k0 < K; k0 += MMA_KC) {
+      // decode tile row (k0/16 + tr) of tile pair q into Ws[tr*16 .. +16][(warp&1)*32 .. +32]
+      dec.step(base + (size_t)((k0 >> 4) + tr) * n, lane, [&](int m, float2 w) {
         const int row = tr * 16 + rr0 + ((m & 1) ? 8 : 0);          // pairs 1,3: rows +8
         const int col = cc0 + (m >> 2) * 16 + (((m >> 1) & 1) ? 8 : 0);  // tile m/4; pairs 2,3: cols +8
         Ws[row][col] = __float2half(w.x * PAIR_SCALE);
         Ws[row + 1][col] = __float2half(w.y * PAIR_SCALE);
+      });
+      // the item's rows of xt for this K step, zero rows past cnt
+      for (int i = tid; i < nrb * 16 * (MMA_KC / 2); i += 128) {
+        const int rw = i / (MMA_KC / 2), c2 = i % (MMA_KC / 2);
+        const int p = prow[rw];
+        reinterpret_cast<half2*>(&Xs[rw][0])[c2] =
+            p >= 0 ? __ldg(reinterpret_cast<const half2*>(xt + ((size_t)proj * P + p) * K + k0) + c2) : zero2;
       }
-    }
-    // the item's rows of xt for this K step, zero rows past cnt
-    for (int i = tid; i < nrb * 16 * (MMA_KC / 2); i += 128) {
-      const int rw = i / (MMA_KC / 2), c2 = i % (MMA_KC / 2);
-      const int p = prow[rw];
-      reinterpret_cast<half2*>(&Xs[rw][0])[c2] =
-          p >= 0 ? __ldg(reinterpret_cast<const half2*>(xt + ((size_t)proj * P + p) * K + k0) + c2) : zero2;
-    }
-    __syncthreads();
-    #pragma unroll
-    for (int kk = 0; kk < MMA_KC; kk += 16) {
-      wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> bf;
-      wmma::load_matrix_sync(bf, &Ws[kk][warp * 16], WS_LD);
+      __syncthreads();
       #pragma unroll
-      for (int rb = 0; rb < MMA_RB; ++rb) {
-        if (rb < nrb) {
-          wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> af;
-          wmma::load_matrix_sync(af, &Xs[rb * 16][kk], XS_LD);
-          wmma::mma_sync(acc[rb], af, bf, acc[rb]);
+      for (int kk = 0; kk < MMA_KC; kk += 16) {
+        wmma::fragment<wmma::matrix_b, 16, 16, 16, half, wmma::row_major> bf;
+        wmma::load_matrix_sync(bf, &Ws[kk][warp * 16], WS_LD);
+        #pragma unroll
+        for (int rb = 0; rb < MMA_RB; ++rb) {
+          if (rb < nrb) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, half, wmma::row_major> af;
+            wmma::load_matrix_sync(af, &Xs[rb * 16][kk], XS_LD);
+            wmma::mma_sync(acc[rb], af, bf, acc[rb]);
+          }
         }
       }
+      __syncthreads();
     }
-    __syncthreads();
-  }
+  });
   #pragma unroll
   for (int rb = 0; rb < MMA_RB; ++rb) {
     if (rb < nrb) {
@@ -454,11 +488,10 @@ __global__ void __launch_bounds__(VMAX) stq_group_pairs(const int* __restrict__ 
 
 // The verify GEMV for one item of exactly TT pairs: stq_gemv_rows' loop, with no padding rows and a K split (S
 // slices, written in the [proj, s, p, n] layout stq_mid / stq_finish sum).
-template <int TT>
+template <int TT, typename D>
 __device__ __forceinline__ void verify_body(const half* __restrict__ xt, int P, int proj, int s, int S,
                                             const int* __restrict__ prow, const uint32_t* __restrict__ base,
-                                            int n, bool wide, const Row& r, const int (&hi)[8], const int (&lo)[8],
-                                            const int (&sh)[8], int K, int N, int q, float* __restrict__ part) {
+                                            int n, const D& dec, int K, int N, int q, float* __restrict__ part) {
   const int lane = threadIdx.x & 31, IT = K >> 4;
   const half* x[TT];
   int pr[TT];
@@ -474,26 +507,20 @@ __device__ __forceinline__ void verify_body(const half* __restrict__ xt, int P, 
     for (int t = 0; t < TT; ++t) acc[i][t] = 0.f;
   const int it0 = (IT * s) / S, it1 = (IT * (s + 1)) / S;
   for (int it = it0; it < it1; ++it) {
-    const uint32_t* st = base + (size_t)it * n;
-    const uint32_t w0 = lane < n ? __ldg(st + lane) : 0u;
-    const uint32_t w1 = (wide && lane + 32 < n) ? __ldg(st + 32 + lane) : 0u;
     float2 fa[TT], fb[TT];
     #pragma unroll
     for (int t = 0; t < TT; ++t) {
       fa[t] = __half22float2(__ldg(reinterpret_cast<const half2*>(x[t] + it * 16)));
       fb[t] = __half22float2(__ldg(reinterpret_cast<const half2*>(x[t] + it * 16 + 8)));
     }
-    #pragma unroll
-    for (int m = 0; m < 8; ++m) {
-      const uint32_t whi = fetch(w0, w1, hi[m], wide), wlo = fetch(w0, w1, lo[m], wide);
-      const float2 w = decode_pair(__funnelshift_r(wlo, whi, sh[m]) & 0xFFFFu, r);
+    dec.step(base + (size_t)it * n, lane, [&](int m, float2 w) {
       float* a = acc[(m >> 2) * 2 + ((m >> 1) & 1)];
       #pragma unroll
       for (int t = 0; t < TT; ++t) {
         const float2 xv = (m & 1) ? fb[t] : fa[t];
         a[t] = fmaf(w.x, xv.x, fmaf(w.y, xv.y, a[t]));
       }
-    }
+    });
   }
   #pragma unroll
   for (int i = 0; i < 4; ++i)
@@ -535,20 +562,11 @@ __global__ void __launch_bounds__(WARPS * 32) stq_gemv_class(
   if (q >= Q || (int)blockIdx.y >= *bcount) return;
   const int item = blist[blockIdx.y], slot = item_slot[item];
   const Bank& b = proj ? b1 : b0;
-  const int n = b.nhw[slot], wc = n >> 1;
-  const Row r = kPair1[(n - 24) >> 1];
-  const bool wide = n > 32;
-  int hi[8], lo[8], sh[8];
-  #pragma unroll
-  for (int h = 0; h < 2; ++h)
-    #pragma unroll
-    for (int j = 0; j < 4; ++j) {
-      tap(n, 4 * lane + j, hi[h * 4 + j], lo[h * 4 + j], sh[h * 4 + j]);
-      hi[h * 4 + j] += h * wc;
-      lo[h * 4 + j] += h * wc;
-    }
+  const int n = b.nhw[slot];
   const uint32_t* base = b.words + b.off[slot] + (size_t)q * IT * n;
-  verify_body<TT>(xt, P, proj, s, S, rows + item_start[item], base, n, wide, r, hi, lo, sh, K, N, q, part);
+  with_decoder(n, lane, [&](const auto& dec) {
+    verify_body<TT>(xt, P, proj, s, S, rows + item_start[item], base, n, dec, K, N, q, part);
+  });
 }
 
 // g, u = fp16(svh * H(sum_s part)); h = fp16(silu(min(g, L)) * clamp(u, -L, L));
@@ -597,25 +615,21 @@ __global__ void __launch_bounds__(HAD) stq_finish(
   *out = fwht128(y, s) * __half2float(svh_d[(size_t)slot * D + c]) * (wgt ? wgt[p] : 1.f);
 }
 
-// Debug/test: decode whole tiles to row-major fp16 [tiles, 256] through the GEMV's own tap and pair
-// code, so the check covers the window positions and the fragment placement the GEMV relies on.
+// Debug/test: decode whole tiles to row-major fp16 [tiles, 256] through the GEMV's own decoder (FastDec or
+// TapDec, as the GEMV picks it for n), two tiles a block as a GEMV step, so the check covers the window
+// positions and the fragment placement the GEMV relies on.
 __global__ void stq_decode_tiles(const uint32_t* __restrict__ words, int n, half* __restrict__ out) {
-  const int lane = threadIdx.x, wc = n >> 1;
-  const uint32_t* tw = words + (size_t)blockIdx.x * wc;
-  const uint32_t w0 = lane < wc ? tw[lane] : 0u;
-  const Row r = kPair1[(n - 24) >> 1];
+  const int lane = threadIdx.x;
   const int r0 = (lane & 3) * 2, c0 = lane >> 2;
-  half* o = out + (size_t)blockIdx.x * 256;
-  #pragma unroll
-  for (int j = 0; j < 4; ++j) {
-    int hi, lo, sh;
-    tap(n, 4 * lane + j, hi, lo, sh);
-    const uint32_t whi = __shfl_sync(FULL, w0, hi), wlo = __shfl_sync(FULL, w0, lo);
-    const float2 w = decode_pair(__funnelshift_r(wlo, whi, sh) & 0xFFFFu, r);
-    const int row = r0 + ((j & 1) ? 8 : 0), col = c0 + ((j & 2) ? 8 : 0);
-    o[row * 16 + col] = __float2half(w.x * PAIR_SCALE);
-    o[(row + 1) * 16 + col] = __float2half(w.y * PAIR_SCALE);
-  }
+  half* o = out + (size_t)blockIdx.x * 512;
+  with_decoder(n, lane, [&](const auto& dec) {
+    dec.step(words + (size_t)blockIdx.x * n, lane, [&](int m, float2 w) {
+      const int row = r0 + ((m & 1) ? 8 : 0), col = c0 + ((m & 2) ? 8 : 0);
+      half* ot = o + (m >> 2) * 256;
+      ot[row * 16 + col] = __float2half(w.x * PAIR_SCALE);
+      ot[(row + 1) * 16 + col] = __float2half(w.y * PAIR_SCALE);
+    });
+  });
 }
 
 // Debug/test: every codeword's pair at rate n, packed (w0 bits | w1 bits << 16), as stq_pair1.decode_all_codewords.
@@ -817,7 +831,8 @@ void project_stq(torch::Tensor x, int64_t rdiv, torch::Tensor slots, torch::Tens
 void decode_tiles(torch::Tensor words, int64_t n, torch::Tensor out) {
   TORCH_CHECK(n >= 24 && n <= 64 && n % 2 == 0, "PAIR1 rates are even n in 24..64");
   const int tiles = words.numel() / n;
-  stq_decode_tiles<<<tiles, 32, 0, at::cuda::getCurrentCUDAStream()>>>(
+  TORCH_CHECK(tiles % 2 == 0, "decode_tiles works in GEMV steps of two tiles");
+  stq_decode_tiles<<<tiles / 2, 32, 0, at::cuda::getCurrentCUDAStream()>>>(
       reinterpret_cast<const uint32_t*>(words.data_ptr()), (int)n, hpm(out));
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }

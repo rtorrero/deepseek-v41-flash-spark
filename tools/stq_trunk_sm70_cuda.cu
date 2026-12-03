@@ -109,7 +109,12 @@ __global__ void __launch_bounds__(HAD) trunk_rotate_in(const half* __restrict__ 
 }
 
 // part[s, g, t, n] = 4096 * sum over this split's K of xt[g, t, k] * W_inner[g][k, n]. Grid (ceil(Q/WARPS), G, S).
-template <int TT>
+//
+// NC = 64: every layer bank of the pack is n = 64 (only the head is 96), and at n = 64 tap() collapses to
+// constants. A tile is 32 words, one per lane, and lane l's four pairs t = 4l + j need only word l (lo, and
+// hi for j = 2, 3) and word l - 1 (hi for j = 0, 1), at shifts 24 - 8j, the odd window 4 bits on: one
+// shuffle per tile instead of eight. NC = 0 is the generic path (the head, and any other rate).
+template <int TT, int NC>
 __global__ void __launch_bounds__(WARPS * 32) trunk_gemv(const half* __restrict__ xt, const uint32_t* __restrict__ words,
                                                          int n, uint32_t wmask, int K, int N, int T, int S,
                                                          float* __restrict__ part) {
@@ -155,11 +160,20 @@ __global__ void __launch_bounds__(WARPS * 32) trunk_gemv(const half* __restrict_
     }
     #pragma unroll
     for (int h = 0; h < 2; ++h) {
+      uint32_t prev = 0u;
+      if constexpr (NC == 64) prev = __shfl_sync(FULL, ra[h], (lane + 31) & 31);
       #pragma unroll
       for (int j = 0; j < 4; ++j) {
-        const uint32_t whi = fetch(ra[h], rb[h], hi[j], two), wlo = fetch(ra[h], rb[h], lo[j], two);
-        const uint32_t f = __funnelshift_r(wlo, whi, sh[j]);
-        const float2 w = decode2((f >> fr[j]) & wmask, f & wmask, r);
+        uint32_t f, fo;
+        if constexpr (NC == 64) {
+          f = __funnelshift_r(ra[h], j < 2 ? prev : ra[h], 24 - 8 * j);
+          fo = f >> 4;
+        } else {
+          const uint32_t whi = fetch(ra[h], rb[h], hi[j], two), wlo = fetch(ra[h], rb[h], lo[j], two);
+          f = __funnelshift_r(wlo, whi, sh[j]);
+          fo = f >> fr[j];
+        }
+        const float2 w = decode2(fo & wmask, f & wmask, r);
         float* a = acc[h * 2 + (j >> 1)];
         #pragma unroll
         for (int t = 0; t < TT; ++t) {
@@ -280,10 +294,14 @@ void linear_stq(torch::Tensor x, torch::Tensor trellis, torch::Tensor suh, torch
   float* pt = part.data_ptr<float>();
   trunk_rotate_in<<<dim3(K / HAD, T, G), HAD, 0, stream>>>(xp, G * K, su, K, T, xtp);
   const dim3 grid((N / 32 + WARPS - 1) / WARPS, G, S);
-  if (T == 1) trunk_gemv<1><<<grid, WARPS * 32, 0, stream>>>(xtp, w, n, wmask, K, N, T, S, pt);
-  else if (T == 2) trunk_gemv<2><<<grid, WARPS * 32, 0, stream>>>(xtp, w, n, wmask, K, N, T, S, pt);
-  else if (T <= 4) trunk_gemv<4><<<grid, WARPS * 32, 0, stream>>>(xtp, w, n, wmask, K, N, T, S, pt);
-  else trunk_gemv<8><<<grid, WARPS * 32, 0, stream>>>(xtp, w, n, wmask, K, N, T, S, pt);
+#define TRUNK_GEMV(TT)                                                                         \
+  (n == 64 ? trunk_gemv<TT, 64><<<grid, WARPS * 32, 0, stream>>>(xtp, w, n, wmask, K, N, T, S, pt) \
+           : trunk_gemv<TT, 0><<<grid, WARPS * 32, 0, stream>>>(xtp, w, n, wmask, K, N, T, S, pt))
+  if (T == 1) TRUNK_GEMV(1);
+  else if (T == 2) TRUNK_GEMV(2);
+  else if (T <= 4) TRUNK_GEMV(4);
+  else TRUNK_GEMV(8);
+#undef TRUNK_GEMV
   if (y.scalar_type() == torch::kFloat)
     trunk_finish<float><<<dim3(N / HAD, T, G), HAD, 0, stream>>>(pt, S, G, T, N, sv, y.data_ptr<float>(), G * N);
   else

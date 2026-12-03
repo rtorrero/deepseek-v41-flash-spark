@@ -285,7 +285,9 @@ class SM70Decoder:
         ckv, ik = c.shared_on(sh["src"], d)
         compress_lens = (pos + 1) // r
         if L in self.W.indexers:
-            st["topk"].copy_(self._indexer(x, qr, L, st, compress_lens, ik))
+            top = self._indexer(x, qr, L, st, compress_lens, ik)
+            if top is not st["topk"]:
+                st["topk"].copy_(top)
         idx = st["topk"]
         if not gather:  # the fused attention gathers the rows itself (G.attention)
             return ckv, idx
@@ -314,7 +316,10 @@ class SM70Decoder:
             )
         elif 0 <= a.candidate_source_layer < L:
             score = score.masked_fill(~cand[:, : score.size(1)], float("-inf"))
-        idx = score.topk(a.index_topk, dim=-1, sorted=False).indices.sort(dim=-1).values
+        idx = score.topk(a.index_topk, dim=-1, sorted=False).indices
+        if GLUE:  # the same sort + mask, written straight into st["topk"] (G.sorted_topk_)
+            return G.sorted_topk_(idx, compress_lens, st["topk"])
+        idx = idx.sort(dim=-1).values
         return torch.where(idx < compress_lens[:, None], idx, torch.full_like(idx, -1))
 
     # ------------------------------------------------------------------ layer pieces
@@ -373,8 +378,12 @@ class SM70Decoder:
         d = self.layer_dev[L]
         st = self.st[d]
         slots = st["slots"] if GLUE else self.tier.lut[L][st["route_idx"]]
-        hot = self.tier._gpu_moe(st["y"], slots, st["route_w"], d, a.swiglu_limit)
         ffn = G.expert_ffn if GLUE and getattr(w.sh_w1, "is_stq", False) else R.expert_ffn
+        if GLUE and getattr(self.tier, "moe_parts", False):  # StqTier: sum, round and add in one kernel
+            parts = self.tier._gpu_moe(st["y"], slots, st["route_w"], d, a.swiglu_limit, parts=True)
+            G.moe_combine(parts, ffn(st["y"], w.sh_w1, w.sh_w2, w.sh_w3, a.swiglu_limit), st["moe"])
+            return
+        hot = self.tier._gpu_moe(st["y"], slots, st["route_w"], d, a.swiglu_limit)
         st["moe"].copy_(hot.float() + ffn(st["y"], w.sh_w1, w.sh_w2, w.sh_w3, a.swiglu_limit).float())
 
     def _layer_b2(self, L, ram: bool = True):

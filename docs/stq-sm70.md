@@ -522,15 +522,54 @@ the eval kit defaults for LiveCodeBench. Results and scripts: `/mnt/12tb/dsv41-s
   its one agentic miss is a wrong choice (an in-stock cable, but not the cheapest one in stock).
 - Small samples: one run, 8 + 6 problems. A difference of one problem is noise.
 
+## Decode kernels, second pass (2026-12-03)
+
+`tools/decode_profile.py` profiles the graphed decode step kernel by kernel. CUPTI sees the kernels inside the
+graphs, and their sum matches the wall time to 0.1 ms, so there are no launch gaps left: the step is kernel
+time. Before this pass, at 45.0 ms a step (22.2 tok/s), a layer was 1140 us: trunk GEMV + finish 461, routed
+GEMV 335, everything else ~340 (HC mixes, router, attention core, the MoE combine's copies, the indexer's
+top-k and sort).
+
+| change | where | measured |
+|---|---|---|
+| trunk K split: cap 8 -> power of two near 4096 warps, at least 4 K steps a warp | `StqLinear.splits` | wq_a 29 -> 17 us, wkv 28 -> 11 (they had 320 and 128 warps) |
+| trunk GEMV at n = 64 (every layer bank): `tap()` is constants there, one shuffle per tile instead of eight | `trunk_gemv<TT, 64>` | wq_b / wo_a / wo_b 634-663 -> 725-782 G weights/s; layer trunk 346 -> 256 us (`tools/trunk_sweep.py`, layer 30, T = 1) |
+| routed GEMV: a lane's four windows sit in 31 bits for n <= 42 (the pack has 24, 26, 32, 40), so two shuffles and a funnel shift per tile replace 8 shuffles (16 + 8 selects at n = 40) | `FastDec` in `stq_moe_sm70_cuda.cu`, in all four GEMV kernels | T = 1 in a graph: 316 / 302 / 322 -> 291 / 269 / 269 us (layers 0 / 20 / 39); verify block 1.18 -> 0.99 ms; prefill 10-25 % |
+| MoE output: parts sum + fp16 rounding + shared expert add in one kernel | `glue_sm70.moe_combine` | ~25 us a layer of reduce / copies / add -> 5 us |
+| indexer: sort the top-512 by rank counting (indices are distinct) | `glue_sm70.sorted_topk_` | 62 us -> 3.2 us a call (8 a step) |
+| router 384 programs instead of 96; hc_pre_norm 16 warps | `glue_sm70.router`, `hc_pre_norm` | 19.5 -> 13.1 us; 6.0 -> 5.5 us (`tools/glue_tune.py`) |
+
+The FastDec idea is the one the table under "What bounds the GEMV" says lost (4-6 shuffles with per-lane
+selects). The difference: pair t = 4l + j's window ends at l*n/2 + ((j+1)*n >> 3), so everything that depends on
+the lane goes into one realignment per tile (word a0, a1 and a shift o, computed once per warp), and each pair is
+the same shift and mask as before. Rates above 42 keep the old decoder (`TapDec`), chosen per warp.
+
+Correctness: `tools/test_stq_moe_sm70.py` 30/30 (whole tiles now go through the GEMV's own decoder, both
+decoders across all 21 rates, bit-exact), `tools/test_stq_trunk_sm70.py` 20/20 (rel 2.0-2.2e-4 against float64,
+as before), `engine/test_glue_sm70.py` all ok (moe_combine within one fp16 ulp; the sort identical).
+Teacher-forced fused vs torch path (`tools/glue_tf.py`, 576 positions): KL mean 7.6e-4, median 1.4e-5, max
+0.045, top-1 99.5 % (before this pass: 7.3e-4 / 8.6e-6 / 0.107 / 99.5 %).
+
+End to end (`tools/decode_profile.py`): 45.0 -> **35.9 ms a step, 22.2 -> 27.9 tok/s**, a layer 1140 -> 897 us.
+`tools/spec_ab.py`, greedy, 200 tokens on short prompts: code / prose-es / reasoning 23.3 / 22.9 / 22.5 ->
+**29.5 / 29.6 / 29.7 tok/s**; the tokens match the old build for the first 91 / 99 / 200 (then a near-tie
+flips, as with any change of summation order). DSpark: 25.1 / 19.8 / 9.9 tok/s (was 20.7 / 17.3), still below
+plain; the reasoning prompt still drafts ~1.01 tokens a block.
+
+Where the 897 us a layer go now: routed GEMV 269, trunk GEMV 241, trunk finish + rotate-in 61, HC mixes and
+pre-norm / post ~58, router 31, attention core (gather, two cuBLAS GEMMs + split-K reduce, softmax) ~38, the
+indexer's torch top-k ~19, the head (n = 96, generic GEMV) 28.
+
 ## What is left
 
 1. **Fuse the glue of graph A.** Done: one graph per layer when nothing is cold (~1 %, see "Decode: one
    graph per layer"). What is left there is ~150 small kernels a layer, ~0.75 ms of the ~1.5 ms: dtype
    copies, rmsnorms, the HC mix projection (a V100 tuning of tools/fp32_skinny.py), router and attention
    glue. Any change to their math has to be checked against the token-identical outputs above.
-2. **Fewer instructions per weight.** The routed GEMV for T > 1 should decode once per expert for every pair
-   on it, as the trunk GEMV already does for its rows; for T = 1 the candidate is Volta's `mma.m8n8k4`
-   (fp16 in, fp32 accumulate) in place of the conversions and FMAs. CUDA graphs remove the launch gaps.
+2. **Fewer instructions per weight.** Done in part (see "Decode kernels, second pass"): one or two shuffles
+   per tile. Next candidate: Volta's `mma.m8n8k4` (fp16 in, fp32 accumulate) in place of the conversions and
+   FMAs, which needs each quad pair's lanes to share a K set (a different pair-to-lane assignment); it would
+   also make a T = 7 verify block cost about what T = 1 does.
 3. **The loop, evaluated**: sampling (temperature 1.0, as the article) and the kit's 33-problem LiveCodeBench
    run (`bench_data/lcb_eval.py`), stock vs loop + LoopCD.
 

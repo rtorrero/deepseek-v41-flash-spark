@@ -120,7 +120,9 @@ def hc_pre_norm(h, pre_mix, w, eps: float, out=None):
     """R.rmsnorm(R.hc_pre(h, pre_mix), w, eps): h [T, hc, D] fp32 -> [T, D] in w's dtype (the compute dtype)."""
     T, hc, D = h.shape
     y = torch.empty(T, D, dtype=w.dtype, device=h.device) if out is None else out
-    _hc_pre_norm[(T,)](h, pre_mix, w, y, D, eps, HC=hc, BD=triton.next_power_of_2(D), num_warps=8)
+    # one program per row reads hc * D fp32: more warps keep more loads in flight (tools/glue_tune.py, T = 1,
+    # 2026-12-03: 4 / 8 / 16 / 32 warps 6.6 / 6.0 / 5.5 / 5.0 us)
+    _hc_pre_norm[(T,)](h, pre_mix, w, y, D, eps, HC=hc, BD=triton.next_power_of_2(D), num_warps=16)
     return y
 
 
@@ -345,7 +347,9 @@ def router(y, gate_w, gate_bias, lut, topk: int, route_scale: float, idx=None, w
     T, D = y.shape
     NE = gate_w.shape[0]
     dev = y.device
-    KS, BN, BK = 4, 16, 128
+    # 8 K slices x 8 rows: 384 programs instead of 96 for the 7.9 MB fp32 gate (tools/glue_tune.py, T = 1,
+    # 2026-12-03: KS 4 / BN 16, 19.5 us -> KS 8 / BN 8, 13.1 us; 20 and 40 slices no better)
+    KS, BN, BK = 8, 8, 128
     assert NE % BN == 0 and D % (KS * BK) == 0
     part = torch.empty(T, KS, NE, dtype=torch.float32, device=dev)
     idx = torch.empty(T, topk, dtype=torch.int64, device=dev) if idx is None else idx
@@ -355,6 +359,56 @@ def router(y, gate_w, gate_bias, lut, topk: int, route_scale: float, idx=None, w
     _router_final[(T,)](part, gate_bias, lut, idx, slots, wts, NE, KS=KS, route_scale=route_scale, TOPK=topk,
                         BE=triton.next_power_of_2(NE), BJ=triton.next_power_of_2(topk), num_warps=4)
     return idx, wts, slots
+
+
+# ----------------------------------------------------------------------------- MoE output
+@triton.jit
+def _moe_combine(PARTS, SH, OUT, TD, K: tl.constexpr, BN: tl.constexpr):
+    """Grid (cdiv(T*D, BN),): out = fp32(fp16(sum_k parts[k])) + fp32(shared)."""
+    i = tl.program_id(0) * BN + tl.arange(0, BN)
+    m = i < TD
+    acc = tl.load(PARTS + i, mask=m, other=0.0)
+    for k in tl.static_range(1, K):
+        acc += tl.load(PARTS + k * TD + i, mask=m, other=0.0)
+    r = acc.to(tl.float16).to(tl.float32) + tl.load(SH + i, mask=m, other=0.0).to(tl.float32)
+    tl.store(OUT + i, r, mask=m)
+
+
+def moe_combine(parts, shared, out):
+    """The decoder's `out = routed.float() + shared.float()` with routed = parts.view(K, T, D).sum(0).to(fp16),
+    in one launch: parts [K*T, D] fp32 (stq_moe_sm70's per-pair contract, pair k of every row first), shared
+    [T, D] fp16, out [T, D] fp32. Measured in the decode step (2026-12-03): the torch version was a reduce, two
+    dtype copies, an add and a copy into the buffer, ~25 us a layer."""
+    T, D = shared.shape
+    K = parts.shape[0] // T
+    _moe_combine[(triton.cdiv(T * D, 1024),)](parts, shared, out, T * D, K=K, BN=1024, num_warps=4)
+    return out
+
+
+# ----------------------------------------------------------------------------- indexer: sort the top-k
+@triton.jit
+def _rank_sort(IDX, CLEN, OUT, N: tl.constexpr, BI: tl.constexpr, BJ: tl.constexpr):
+    """Grid (N / BI, T). A row's indices are distinct, so rank(i) = #{j : idx[j] < idx[i]} is a permutation:
+    out[t, rank(i)] = idx[t, i] is the row sorted ascending; indices >= clen[t] become -1 (they sort last)."""
+    t = tl.program_id(1)
+    a = tl.load(IDX + t * N + tl.program_id(0) * BI + tl.arange(0, BI))
+    cnt = tl.zeros([BI], dtype=tl.int32)
+    for j0 in range(0, N, BJ):
+        b = tl.load(IDX + t * N + j0 + tl.arange(0, BJ))
+        cnt += tl.sum((b[None, :] < a[:, None]).to(tl.int32), axis=1)
+    cl = tl.load(CLEN + t)
+    tl.store(OUT + t * N + cnt, tl.where(a < cl, a, -1).to(OUT.dtype.element_ty))
+
+
+def sorted_topk_(idx, clen, out):
+    """out = where(idx < clen, idx, -1) with idx sorted ascending per row: what sm70_decode._indexer did with
+    .sort(dim=-1).values and torch.where. idx [T, N] distinct per row (top-k indices), N a power of two >= 16.
+    Measured at N = 512 in a CUDA graph (2026-12-03): torch's sort + where 62 us; this kernel 16 us with 64 x 64
+    blocks, 3.2 us with 16 rows against the whole row (32 programs, one pass)."""
+    T, N = idx.shape
+    assert N >= 16 and N & (N - 1) == 0 and idx.is_contiguous() and out.is_contiguous()
+    _rank_sort[(N // 16, T)](idx, clen, out, N=N, BI=16, BJ=N, num_warps=4)
+    return out
 
 
 # ----------------------------------------------------------------------------- shared expert

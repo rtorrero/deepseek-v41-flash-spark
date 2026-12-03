@@ -330,8 +330,11 @@ class StqTier:
             f.close()
 
     # ------------------------------------------------------------------ the TieredExperts interface
-    def _gpu_moe(self, y, slots, weights, dev, limit):
-        """y [T, D], slots [T, k] (bank slots, via lut), weights [T, k] -> fp16 [T, D].
+    moe_parts = True  # _gpu_moe(..., parts=True) for decode-sized calls (sm70_decode._layer_b1 with the glue)
+
+    def _gpu_moe(self, y, slots, weights, dev, limit, parts: bool = False):
+        """y [T, D], slots [T, k] (bank slots, via lut), weights [T, k] -> fp16 [T, D]; with `parts` (decode-sized
+        calls only) the per-pair fp32 rows [k*T, D] before the sum, for glue_sm70.moe_combine.
 
         Decode-sized calls (at most DECODE_PAIRS pairs: a step, a DSpark block) need no host sync, so they capture
         in a CUDA graph: a step takes the per-pair GEMV, a DSpark block the pairs grouped by expert on the device
@@ -343,8 +346,9 @@ class StqTier:
         T, k = slots.shape
         if T * k <= self.DECODE_PAIRS:
             if VERIFY_GROUPED and 1 < T <= SM.VERIFY_TOKENS:
-                return SM.moe_verify_stq(y16, slots, weights, ex, limit, splits=4)
-            return SM.moe_forward_stq(y16, slots, weights, ex, limit, splits=self.splits)
+                return SM.moe_verify_stq(y16, slots, weights, ex, limit, splits=4, return_parts=parts)
+            return SM.moe_forward_stq(y16, slots, weights, ex, limit, splits=self.splits, return_parts=parts)
+        assert not parts, "parts only for decode-sized calls"
         step = max(1, self.prefill_pairs // k)
         return torch.cat([SM.moe_prefill_stq(y16[i:i + step], slots[i:i + step], weights[i:i + step], ex, limit)
                           for i in range(0, T, step)])
