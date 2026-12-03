@@ -31,6 +31,15 @@ from decode_attn import decode_attention  # noqa: E402
 from engine import model as M  # noqa: E402
 from engine.fastdecode import _fp32_lin  # noqa: E402
 from engine.hc_sinkhorn import hc_split_sinkhorn  # noqa: E402
+from engine import glue_sm70 as G  # noqa: E402
+
+# The decode layer's small kernels fused (engine/glue_sm70.py). Measured on layer 30 with the STQ pack, one
+# card, T = 1, in CUDA graphs (tools/tp_layer_proto.py, 2026-12-03): 1367 -> 871 us a layer, 165 -> ~60
+# kernels; every fused function against its reference in engine/test_glue_sm70.py. End to end (STQ pack,
+# greedy, 5 prompts): 15.4 -> 22.5 tok/s; teacher-forced over 576 positions (tools/glue_tf.py) the fused
+# step's logits are KL 7.3e-4 mean / 8.6e-6 median from the torch path's, top-1 99.5 % the same -- the
+# order of the SWA replay's KL (5.6e-4). DSV41_GLUE=0 restores the torch path (for A/B runs).
+GLUE = os.environ.get("DSV41_GLUE", "1") == "1"
 
 def _select_candidates(logits, compress_lens, topk_blocks, block_size):
     """`Model._select_candidates` without `repeat_interleave`, whose output size is computed on
@@ -75,6 +84,7 @@ class SM70Decoder:
                 "y": torch.zeros(T, a.dim, dtype=R.CDT, device=d),
                 "route_idx": torch.zeros(T, k, dtype=torch.long, device=d),
                 "route_w": torch.zeros(T, k, dtype=torch.float32, device=d),
+                "slots": torch.zeros(T, k, dtype=torch.long, device=d),  # lut[route_idx], from G.router
                 "moe": torch.zeros(T, a.dim, dtype=torch.float32, device=d),
                 "cpu_out": torch.zeros(T, a.dim, dtype=torch.float32, device=d),
                 "topk": torch.full((T, a.index_topk), -1, dtype=torch.long, device=d),
@@ -171,6 +181,9 @@ class SM70Decoder:
         return torch.cat([x[..., :-rd], R.apply_rotary(x[..., -rd:], fq, inverse=inverse)], dim=-1)
 
     def _hc_mixes(self, x, hc_fn, hc_scale, hc_base):
+        a = self.a
+        if GLUE:
+            return G.hc_mix(x, hc_fn, hc_scale, hc_base, a.hc_mult, a.hc_sinkhorn_iters, a.hc_eps, a.norm_eps)
         xb = x.flatten(1)
         rsqrt = torch.rsqrt(xb.float().square().mean(-1, keepdim=True) + self.a.norm_eps)
         mixes = _fp32_lin(xb, hc_fn) * rsqrt
@@ -185,6 +198,8 @@ class SM70Decoder:
         d = self.layer_dev[L]
         pos = st["pos"]
         fq = self._freqs(d, w.ratio)[pos]
+        if GLUE:
+            return self._attention_glue(x, w, L, st, sh, fq)
         qr = R.rmsnorm(R.dense(x, w.wq_a), w.q_norm, a.norm_eps)
         q = self._rope(R.dense(qr, w.wq_b).view(T, a.n_heads, a.head_dim), fq)
         kv = self._rope(R.rmsnorm(R.dense(x, w.wkv), w.kv_norm, a.norm_eps), fq)
@@ -202,7 +217,25 @@ class SM70Decoder:
         o = R.wo_a_proj(o, w.wo_a)
         return R.dense(o.flatten(1), w.wo_b)
 
-    def _compressed(self, x, qr, w, L, st, sh):
+    def _attention_glue(self, x, w, L, st, sh, fq):
+        """_attention with the fused kernels: q's norm and RoPE, kv's norm + RoPE + ring write, one gather of
+        the window and compressed keys, the sinked softmax, the inverse RoPE."""
+        a, T = self.a, self.T
+        rd = a.rope_head_dim
+        qr = G.rmsnorm(R.dense(x, w.wq_a), w.q_norm, a.norm_eps)
+        q = R.dense(qr, w.wq_b).view(T, a.n_heads, a.head_dim)
+        G.rope_(q, fq, rd)
+        ring = self.loop.ring(L) if self.loop is not None else self.c.win[L]
+        G.norm_rope_ring(R.dense(x, w.wkv), w.kv_norm, a.norm_eps, fq, rd, st["pos"], ring)
+        ckv = idx = None
+        if w.ratio:
+            ckv, idx = self._compressed(x, qr, w, L, st, sh, gather=False)
+        o = G.attention(q, ring, st["pos"], a.window_size, ckv, idx, w.attn_sink, a.head_dim ** -0.5)
+        G.rope_(o, fq, rd, inverse=True)
+        o = R.wo_a_proj(o.reshape(T, a.o_groups, -1), w.wo_a)
+        return R.dense(o.flatten(1), w.wo_b)
+
+    def _compressed(self, x, qr, w, L, st, sh, gather: bool = True):
         """sh: {'parity', 'src'} for the graph being built; the source caches are resolved per device."""
         a = self.a
         T = self.T
@@ -254,6 +287,8 @@ class SM70Decoder:
         if L in self.W.indexers:
             st["topk"].copy_(self._indexer(x, qr, L, st, compress_lens, ik))
         idx = st["topk"]
+        if not gather:  # the fused attention gathers the rows itself (G.attention)
+            return ckv, idx
         return ckv[idx.clamp_min(0)], idx >= 0
 
     def _indexer(self, x, qr, L, st, compress_lens, ik):
@@ -293,6 +328,8 @@ class SM70Decoder:
         if self.spec and L in a.dspark_target_layer_ids:
             i = list(a.dspark_target_layer_ids).index(L)
             self.main_hidden[:, i * a.dim : (i + 1) * a.dim] = h.float().mean(dim=1)
+        if GLUE:
+            return self._layer_a_glue(L, sh, w, st, h)
         residual = h
         attn_pre, attn_post, attn_comb = self._hc_mixes(
             h, w.hc_attn_fn, w.hc_attn_scale, w.hc_attn_base
@@ -316,20 +353,38 @@ class SM70Decoder:
         st["route_idx"].copy_(idx)
         st["route_w"].copy_(wts)
 
+    def _layer_a_glue(self, L, sh, w, st, h):
+        a = self.a
+        attn_pre, attn_post, attn_comb = self._hc_mixes(h, w.hc_attn_fn, w.hc_attn_scale, w.hc_attn_base)
+        y = G.hc_pre_norm(h, st["pre_mix"], w.attn_norm, a.norm_eps)
+        y = self._attention(y, w, L, st, sh)
+        G.hc_post(y, h, attn_post, attn_comb, out=st["h"])  # h may be st["h"]: the kernel is in-place safe
+        h = st["h"]
+        hca = (a.hc_mult, a.hc_sinkhorn_iters, a.hc_eps, a.norm_eps)
+        G.hc_mix(h, w.hc_ffn_fn, w.hc_ffn_scale, w.hc_ffn_base, *hca,
+                 out=(st["ffn_pre"], st["ffn_post"], st["ffn_comb"]))
+        G.hc_pre_norm(h, attn_pre, w.ffn_norm, a.norm_eps, out=st["y"])
+        G.router(st["y"], w.gate_w, w.gate_bias, self.tier.lut[L], a.n_activated_experts, a.route_scale,
+                 idx=st["route_idx"], wts=st["route_w"], slots=st["slots"])
+
     def _layer_b1(self, L):
         a = self.a
         w = self.W.layers[L]
         d = self.layer_dev[L]
         st = self.st[d]
-        slots = self.tier.lut[L][st["route_idx"]]
+        slots = st["slots"] if GLUE else self.tier.lut[L][st["route_idx"]]
         hot = self.tier._gpu_moe(st["y"], slots, st["route_w"], d, a.swiglu_limit)
-        st["moe"].copy_(
-            hot.float() + R.expert_ffn(st["y"], w.sh_w1, w.sh_w2, w.sh_w3, a.swiglu_limit).float()
-        )
+        ffn = G.expert_ffn if GLUE and getattr(w.sh_w1, "is_stq", False) else R.expert_ffn
+        st["moe"].copy_(hot.float() + ffn(st["y"], w.sh_w1, w.sh_w2, w.sh_w3, a.swiglu_limit).float())
 
     def _layer_b2(self, L, ram: bool = True):
         """ram=False (the fused graph): no RAM-tier output to add; cpu_out would be all zeros."""
         st = self.st[self.layer_dev[L]]
+        if GLUE:  # the fp32 sum goes in as is: the kernel rounds it to fp16 as `.to(R.CDT)` does
+            out = st["moe"] + st["cpu_out"] if ram else st["moe"]
+            G.hc_post(out, st["h"], st["ffn_post"], st["ffn_comb"], out=st["h"])
+            st["pre_mix"].copy_(st["ffn_pre"])
+            return
         out = (st["moe"] + st["cpu_out"] if ram else st["moe"]).to(R.CDT)
         st["h"].copy_(R.hc_post(out, st["h"], st["ffn_post"], st["ffn_comb"]))
         st["pre_mix"].copy_(st["ffn_pre"])
@@ -338,7 +393,10 @@ class SM70Decoder:
         a = self.a
         last = self.layer_dev[-1]
         st = self.st[last]
-        x = R.rmsnorm(R.hc_pre(st["h"], st["pre_mix"]), self.W.norm, a.norm_eps)
+        if GLUE:
+            x = G.hc_pre_norm(st["h"], st["pre_mix"], self.W.norm, a.norm_eps)
+        else:
+            x = R.rmsnorm(R.hc_pre(st["h"], st["pre_mix"]), self.W.norm, a.norm_eps)
         self.logits.copy_(R.head_logits(x, self.W.head))
         if self.spec:  # the drafter's window KV for every block position (accepted or not, as fastdecode)
             m0 = self.W.mtp[0]

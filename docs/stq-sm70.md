@@ -402,6 +402,58 @@ The same request with the same `seed` gives the same text twice (168 identical t
 GPU memory after loading: 28.6-30.7 of 31.7 GiB per card. The server takes one request at a time; the rest
 wait on its lock.
 
+## Tensor parallel? First the glue (2026-12-03)
+
+The layer split runs the four cards one after another, so a decode step uses one GPU at a time. Before
+changing that, `tools/tp_layer_proto.py` built one real decoder layer (30) in tensor parallel over the four
+cards -- heads, wo_a groups, wo_b's input, every expert's and the shared expert's intermediate dim in
+128-blocks (5/5/4/4 of 18), two NCCL all-reduces -- and compared it with the whole layer on one card:
+
+| layer 30, T = 1, CUDA graphs | one card | TP4 |
+| --- | --- | --- |
+| as the engine runs it | 1367 us | 1223 us |
+| with the fused glue below | 871 us | 644 us |
+
+TP4 matches one card (h rel 2.6e-5, same top-6). Only 10 % faster as it stood: `tools/glue_profile.py`
+puts ~0.58 ms of the layer's 1.39 ms in ~150 small kernels (copies, reductions, HC mixes, router, RoPE and
+norms, the KV gathers and the softmax) that TP replicates on every card, and the trellis GEMVs only halve
+when split four ways. NCCL all-reduce between the cards (no NVLink): 19 us per token inside a graph with
+`NCCL_P2P_LEVEL=SYS` (30 us through host memory, the image's default), exact over 1200 random reductions;
+a kernel reading the peers' memory directly (vLLM's custom all-reduce) is unusable here (~70 MB/s).
+
+`engine/glue_sm70.py` fuses those groups into ~10 Triton kernels with the reference's math and roundings
+(`engine/test_glue_sm70.py`: bit-exact or a few ulps each; the attention 1.9e-4 because P @ V is one GEMM
+over the window and compressed keys). In the engine (`DSV41_GLUE`, on by default):
+
+| decode, greedy | before | fused |
+| --- | --- | --- |
+| stock, 5 prompts | 15.4 tok/s | 22.5 tok/s |
+| loop R4-B' (server) | 11.5 tok/s | 15.1-15.8 tok/s |
+
+Teacher-forced (`tools/glue_tf.py`, 3 prompts x 192 tokens): KL 7.3e-4 mean, 8.6e-6 median, 0.11 max,
+top-1 99.5 % the same. Greedy texts stay identical for 3 of 6 prompts and part at a near-tie after 40-60 %
+of the others. Next: TP4 on top (644 us a layer in the prototype, ~2x the fused single card).
+
+## DSpark, sampled (2026-12-03)
+
+`SM70Engine.spec_iter` also takes sampled requests now: speculative sampling with the drafter's greedy
+tokens as a one-hot draft -- accept draft i with probability p_i(draft_i), replace the first rejected one by a
+sample of p_i without it, a bonus sample when all pass -- which emits exactly plain sampling's distribution.
+The server uses it whenever it was started with `spec` (`DSV41_SPEC_SAMPLE=0` to keep sampled requests off it).
+
+With the fused glue DSpark no longer pays: the verify step of 7 tokens costs ~3 single steps, because the
+routed GEMV decodes each expert once per (token, expert) pair (42 per layer) instead of once per expert.
+
+| server, 700 tokens | plain | DSpark | tokens / step |
+| --- | --- | --- | --- |
+| code, greedy | 22.5 tok/s | 21.2 tok/s | 3.04 |
+| code, T 1.0 | 21.2 tok/s | 17.6 tok/s | 2.6 |
+| prose, T 1.0 | 21.2 tok/s | 13.8 tok/s | 2.07 |
+
+The loop with DSpark runs out of memory on cuda:3 (drafter + LoRA + per-pass rings). So llama-swap serves
+both models without it; `deepseek-v4.1-flash-stq-dspark` is there to try. What would make it pay: a verify
+MoE that decodes each expert once for all its pairs, inside the graph.
+
 ## What is left
 
 1. **Fuse the glue of graph A.** Done: one graph per layer when nothing is cold (~1 %, see "Decode: one
