@@ -36,6 +36,12 @@ def _split(v):
 class SM70ApiEngine(Engine):
     # DSpark verifies a block of dspark_block_size + 1 = 7 tokens past the last accepted one
     context_margin = 8
+    # The server's decoding gate (server/tool_grammar.py): the tool-call grammar on requests with tools, the
+    # plain-text gate on the others. Measured (bench/agentic_bench.py, 2026-12-03): without it the loop
+    # adapter wrote malformed DSML in 4 of 13 tasks ("<｜DSML｜ calls>", "<place_order\">", runs of
+    # "</function>") that the server could not parse as tool calls. With it: 12/13 (the miss is a wrong answer, two
+    # events booked instead of one, not a format error); the stock model 13/13 either way.
+    supports_grammar = True
 
     def __init__(self, model_dir: str, *, max_seq: int = 32768, devices: str = "cuda:0,cuda:1,cuda:2,cuda:3",
                  stq_pack: Optional[str] = None, layer_split=None, swa_replay: Optional[bool] = None,
@@ -65,7 +71,7 @@ class SM70ApiEngine(Engine):
         return int(torch.multinomial(probs, 1, generator=gen))
 
     def generate(self, prompt_ids: List[int], *, max_tokens: int, temperature: float, top_p: float,
-                 stop_token_ids: Set[int], seed: Optional[int], ignore_eos: bool = False,
+                 stop_token_ids: Set[int], seed: Optional[int], ignore_eos: bool = False, grammar=None,
                  **_ignored) -> Iterator[List[int]]:
         eng = self.eng
         stop = set() if ignore_eos else set(stop_token_ids)
@@ -73,7 +79,8 @@ class SM70ApiEngine(Engine):
             eng.decoder.use_graphs = True
             logits, t_prefill = eng.prefill(prompt_ids)
             n, t0 = 0, time.time()
-            spec = eng.spec and (temperature <= 0 or SPEC_SAMPLE)
+            # a gate masks one row per step here; DSpark's verify block would need it per row: plain decoding then
+            spec = eng.spec and (temperature <= 0 or SPEC_SAMPLE) and grammar is None
             acc: list = []
             gen = None
             if seed is not None:
@@ -87,8 +94,14 @@ class SM70ApiEngine(Engine):
                         yield burst
                 else:
                     while n < max_tokens:
+                        # the first token comes from the prefill unmasked, as engine/v41_engine.py: the gate only
+                        # engages on a marker several tokens long, but it must see every token
+                        if grammar is not None and n > 0:
+                            grammar.mask_rows(logits, None)  # in place, the decoder's static logits buffer
                         nxt = self._sample(logits[-1], temperature, top_p, gen)
                         n += 1
+                        if grammar is not None:
+                            grammar.observe([nxt])
                         yield [nxt]
                         if nxt in stop or n >= max_tokens:
                             break

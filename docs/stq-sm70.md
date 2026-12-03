@@ -454,6 +454,30 @@ The loop with DSpark runs out of memory on cuda:3 (drafter + LoRA + per-pass rin
 both models without it; `deepseek-v4.1-flash-stq-dspark` is there to try. What would make it pay: a verify
 MoE that decodes each expert once for all its pairs, inside the graph.
 
+## Bench: STQ, STQ + loop, Qwen3.8-Flash-Next (2026-12-03)
+
+Three models behind llama-swap on vector: `deepseek-v4.1-flash-stq` (this engine, fused glue, no DSpark),
+`deepseek-v4.1-flash-loop` (the same plus the r4bp-000200 looped-depth adapter) and `Qwen3.8-Flash-Next-NVFP4`
+(1Cat vLLM, TP4 with MTP, for reference). One sample per item, T 0.6 / top-p 0.95 for the agentic suite,
+the eval kit defaults for LiveCodeBench. Results and scripts: `/mnt/12tb/dsv41-sm70/bench-20261203`,
+`bench/agentic_bench.py`, `bench/run_lcb.py`, `bench/summarize.py`.
+
+| | Qwen3.8-Flash-Next | STQ | STQ + loop |
+|---|---|---|---|
+| agentic, 13 tool-use tasks | 12/13, 56 s | 13/13, 332 s | 9/13, 219 s |
+| agentic with the decoding gate | -- | 13/13, 297 s | 12/13, 286 s |
+| LCB medium (8), 16K cap | 6/8 (2 caps), 11.6 min | 8/8, 18.4 min | 8/8, 16.3 min |
+| LCB hard (6), 20K cap | 1/6 (5 caps), 27.4 min | 2/6 (4 caps), 85.3 min | 3/6 (2 caps), 89.0 min |
+| decode on LCB | ~75 tok/s | ~20 tok/s | ~15 tok/s |
+| tokens, LCB medium / hard | 54.4K / 118.9K | 22.0K / 103.3K | 14.5K / 80.4K |
+
+- The loop makes the model terser and better at hard problems (fewer cap hits: 2 vs 4) at 0.75x the decode
+  speed, so wall time ends up about the same. But it broke the DSML tool-call format in 4 of 13 agentic tasks
+  until the server's decoding gate was enabled for this engine (`SM70ApiEngine.supports_grammar`).
+- Qwen is ~4x faster per token, but uses 2.5x the tokens on medium problems and hits the cap on most hard ones;
+  its one agentic miss is a wrong choice (an in-stock cable, but not the cheapest one in stock).
+- Small samples: one run, 8 + 6 problems. A difference of one problem is noise.
+
 ## What is left
 
 1. **Fuse the glue of graph A.** Done: one graph per layer when nothing is cold (~1 %, see "Decode: one
