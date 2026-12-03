@@ -538,6 +538,7 @@ top-k and sort).
 | MoE output: parts sum + fp16 rounding + shared expert add in one kernel | `glue_sm70.moe_combine` | ~25 us a layer of reduce / copies / add -> 5 us |
 | indexer: sort the top-512 by rank counting (indices are distinct) | `glue_sm70.sorted_topk_` | 62 us -> 3.2 us a call (8 a step) |
 | router 384 programs instead of 96; hc_pre_norm 16 warps | `glue_sm70.router`, `hc_pre_norm` | 19.5 -> 13.1 us; 6.0 -> 5.5 us (`tools/glue_tune.py`) |
+| the 128-point Hadamard of every rotate / mid / finish: stages 1-16 by shuffles, 32 and 64 from one smem exchange (14 `__syncthreads` -> 2); the trunk finish's K-split sum unrolled | `fwht128` in both `.cu` | bit-identical to the previous kernels (`bitcmp`, trunk and routed, T = 1 and 7); trunk finish 36 -> 33 us a layer, rotate-in 25 -> 22 |
 
 The FastDec idea is the one the table under "What bounds the GEMV" says lost (4-6 shuffles with per-lane
 selects). The difference: pair t = 4l + j's window ends at l*n/2 + ((j+1)*n >> 3), so everything that depends on
@@ -550,15 +551,29 @@ as before), `engine/test_glue_sm70.py` all ok (moe_combine within one fp16 ulp; 
 Teacher-forced fused vs torch path (`tools/glue_tf.py`, 576 positions): KL mean 7.6e-4, median 1.4e-5, max
 0.045, top-1 99.5 % (before this pass: 7.3e-4 / 8.6e-6 / 0.107 / 99.5 %).
 
-End to end (`tools/decode_profile.py`): 45.0 -> **35.9 ms a step, 22.2 -> 27.9 tok/s**, a layer 1140 -> 897 us.
+End to end (`tools/decode_profile.py`): 45.0 -> **35.0 ms a step, 22.2 -> 28.6 tok/s**, a layer 1140 -> 875 us
+(35.9 ms / 27.9 tok/s before the Hadamard change).
 `tools/spec_ab.py`, greedy, 200 tokens on short prompts: code / prose-es / reasoning 23.3 / 22.9 / 22.5 ->
 **29.5 / 29.6 / 29.7 tok/s**; the tokens match the old build for the first 91 / 99 / 200 (then a near-tie
 flips, as with any change of summation order). DSpark: 25.1 / 19.8 / 9.9 tok/s (was 20.7 / 17.3), still below
 plain; the reasoning prompt still drafts ~1.01 tokens a block.
 
-Where the 897 us a layer go now: routed GEMV 269, trunk GEMV 241, trunk finish + rotate-in 61, HC mixes and
-pre-norm / post ~58, router 31, attention core (gather, two cuBLAS GEMMs + split-K reduce, softmax) ~38, the
-indexer's torch top-k ~19, the head (n = 96, generic GEMV) 28.
+Where the 875 us a layer go now (kernel time 844): routed GEMV 259, trunk GEMV 234, trunk finish + rotate-in 55,
+HC mixes and pre-norm / post ~57, router 31, attention core (gather, two cuBLAS GEMMs + split-K reduce, softmax)
+~37, the indexer's torch top-k ~18, the head (n = 96, generic GEMV) 27, compressor / indexer torch ops ~30.
+
+**Tried, not kept: the multiply-adds on the tensor cores.** Volta's `mma.m8n8k4` (fp16 in, fp32 accumulate) fits
+the decode if lane l decodes virtual lane 4 * rl + q's pairs (q its quad pair, rl its row in it): a quad pair's
+lanes then share one k set and the decoded fp16x2 pairs are A fragments as they are, no conversions, no FMAs.
+`tools/mma_probe.py` measured the fragment layout and found fp16 subnormal inputs exact. Results:
+
+| GEMV | FMA | tensor cores |
+|---|---|---|
+| decode, T = 1, layers 0 / 20 / 39 (B column 0 real) | 291 / 269 / 269 us | 285 / 285 / 286 us |
+| verify block, items of <= 4 pairs (graph, S = 4) | 1.016 ms | 1.011 ms |
+
+Both checks passed (rel vs float64 unchanged). With FastDec the GEMVs are bound by the decode itself and memory
+latency, not by the FMAs, so taking the FMAs away buys nothing.
 
 ## What is left
 
@@ -567,9 +582,8 @@ indexer's torch top-k ~19, the head (n = 96, generic GEMV) 28.
    copies, rmsnorms, the HC mix projection (a V100 tuning of tools/fp32_skinny.py), router and attention
    glue. Any change to their math has to be checked against the token-identical outputs above.
 2. **Fewer instructions per weight.** Done in part (see "Decode kernels, second pass"): one or two shuffles
-   per tile. Next candidate: Volta's `mma.m8n8k4` (fp16 in, fp32 accumulate) in place of the conversions and
-   FMAs, which needs each quad pair's lanes to share a K set (a different pair-to-lane assignment); it would
-   also make a T = 7 verify block cost about what T = 1 does.
+   per tile. The tensor cores in place of the FMAs were tried and gain nothing (same section); what is left is
+   the decode itself (multiply, masks, permutes, the fp16 add: ~9 instructions a pair).
 3. **The loop, evaluated**: sampling (temperature 1.0, as the article) and the kit's 33-problem LiveCodeBench
    run (`bench_data/lcb_eval.py`), stock vs loop + LoopCD.
 

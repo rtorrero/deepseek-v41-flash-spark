@@ -87,15 +87,23 @@ __device__ __forceinline__ uint32_t fetch(uint32_t ra, uint32_t rb, int i, bool 
 }
 
 __device__ __forceinline__ float fwht128(float v, float* s) {
+  // Stages h = 1..16 pair lanes of one warp: shuffles. Stages 32 and 64 mix the four warps: every thread reads the
+  // four values at its lane and does both stages itself -- the same additions in the same order as the stage loop
+  // this replaces (14 __syncthreads, one smem round trip per stage), so the result is bit-identical; 2 here.
   const int i = threadIdx.x;
   #pragma unroll
-  for (int h = 1; h < HAD; h <<= 1) {
-    __syncthreads();
-    s[i] = v;
-    __syncthreads();
-    const float o = s[i ^ h];
+  for (int h = 1; h < 32; h <<= 1) {
+    const float o = __shfl_xor_sync(FULL, v, h);
     v = (i & h) ? (o - v) : (v + o);
   }
+  __syncthreads();  // a previous call's readers are done with s
+  s[i] = v;
+  __syncthreads();
+  const int l = i & 31, w = i >> 5;
+  const float a0 = s[l], a1 = s[l + 32], a2 = s[l + 64], a3 = s[l + 96];
+  const float x = (w & 1) ? a0 - a1 : a0 + a1;  // stage 32
+  const float y = (w & 1) ? a2 - a3 : a2 + a3;
+  v = (w & 2) ? x - y : x + y;                  // stage 64
   return v * HAD_SCALE;
 }
 
@@ -211,6 +219,7 @@ __global__ void __launch_bounds__(HAD) trunk_finish(const float* __restrict__ pa
   __shared__ float s[HAD];
   const int t = blockIdx.y, g = blockIdx.z, c = blockIdx.x * HAD + threadIdx.x;
   float v = 0.f;
+  #pragma unroll 8  // S is up to 64 (StqLinear.splits): keep the loads in flight; the adds stay in order
   for (int i = 0; i < S; ++i) v += part[(((size_t)i * G + g) * T + t) * N + c];
   const float r = fwht128(v, s) * __half2float(svh[(size_t)g * N + c]);
   if constexpr (std::is_same<OutT, float>::value) y[(size_t)t * ldy + (size_t)g * N + c] = r;

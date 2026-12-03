@@ -186,15 +186,23 @@ __device__ __forceinline__ void with_decoder(int n, int lane, B&& body) {
 
 // In-place natural-order Walsh-Hadamard over the block's 128 threads, scaled 1/sqrt(128).
 __device__ __forceinline__ float fwht128(float v, float* s) {
+  // Stages h = 1..16 pair lanes of one warp: shuffles. Stages 32 and 64 mix the four warps: every thread reads the
+  // four values at its lane and does both stages itself -- the same additions in the same order as the stage loop
+  // this replaces (14 __syncthreads, one smem round trip per stage), so the result is bit-identical; 2 here.
   const int i = threadIdx.x;
   #pragma unroll
-  for (int h = 1; h < HAD; h <<= 1) {
-    __syncthreads();
-    s[i] = v;
-    __syncthreads();
-    const float o = s[i ^ h];
+  for (int h = 1; h < 32; h <<= 1) {
+    const float o = __shfl_xor_sync(FULL, v, h);
     v = (i & h) ? (o - v) : (v + o);
   }
+  __syncthreads();  // a previous call's readers are done with s
+  s[i] = v;
+  __syncthreads();
+  const int l = i & 31, w = i >> 5;
+  const float a0 = s[l], a1 = s[l + 32], a2 = s[l + 64], a3 = s[l + 96];
+  const float x = (w & 1) ? a0 - a1 : a0 + a1;  // stage 32
+  const float y = (w & 1) ? a2 - a3 : a2 + a3;
+  v = (w & 2) ? x - y : x + y;                  // stage 64
   return v * HAD_SCALE;
 }
 
