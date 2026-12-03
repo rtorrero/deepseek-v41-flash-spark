@@ -189,6 +189,35 @@ def moe_prefill_stq(x: torch.Tensor, slots: torch.Tensor, weights: torch.Tensor,
     return parts.view(K, T, D).sum(dim=0).to(torch.float16)
 
 
+VERIFY_TOKENS = 8  # stq_moe_sm70_cuda.cu VT: the most tokens a moe_verify_stq call takes (pairs: VMAX = 64)
+
+
+def moe_verify_stq(x: torch.Tensor, slots: torch.Tensor, weights: torch.Tensor, ex: StqExperts,
+                   swiglu_limit: float = 10.0, splits: int = 4, per: int = 4, return_parts: bool = False):
+    """`moe_forward_stq` for a DSpark verify block (T <= VERIFY_TOKENS): the pairs are grouped by expert on the
+    device and each expert is decoded once per `per` (<= 4) of the block's tokens routed to it. No host sync."""
+    assert x.dtype == torch.float16 and x.is_contiguous() and x.shape[1] == ex.gate.d_in
+    T, K = slots.shape
+    P = T * K
+    sl = slots.reshape(-1).to(torch.int32).contiguous()
+    wg = weights.reshape(-1).float().contiguous()
+    D, I = ex.gate.d_in, ex.gate.d_out
+    dev = x.device
+    xt = torch.empty((2, P, D), dtype=torch.float16, device=dev)
+    xd = torch.empty((P, I), dtype=torch.float16, device=dev)
+    part = torch.empty(2 * splits * P * max(I, D), dtype=torch.float32, device=dev)
+    parts = torch.empty((K * T, D), dtype=torch.float32, device=dev)
+    items = torch.empty((3, P), dtype=torch.int32, device=dev)
+    rows = torch.empty(P * per, dtype=torch.int32, device=dev)  # item i: rows[i * per ...]
+    blist = torch.empty(per * P, dtype=torch.int32, device=dev)  # the items by size (1..per pairs)
+    bcount = torch.empty(per, dtype=torch.int32, device=dev)
+    ext().moe_verify_stq(x, sl, wg, *ex.gate.args(), *ex.up.args(), *ex.down.args(), xt, xd, part, parts,
+                         items[0], items[1], items[2], rows, blist, bcount, K, float(swiglu_limit), splits, per)
+    if return_parts:
+        return parts
+    return parts.view(K, T, D).sum(dim=0).to(torch.float16)
+
+
 def project(x: torch.Tensor, slots: torch.Tensor, bank: StqBank, rdiv: int = 1, splits: int = 4) -> torch.Tensor:
     """One projection for pairs (slots [P], input row p // rdiv of x): fp32 [P, out]."""
     sl = slots.reshape(-1).to(torch.int32).contiguous()

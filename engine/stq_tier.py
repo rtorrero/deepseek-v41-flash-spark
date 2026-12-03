@@ -32,6 +32,12 @@ sys.path.insert(0, os.path.join(HERE, "..", "tools"))
 import stq_moe_sm70 as SM  # noqa: E402
 import stq_pair1 as SP  # noqa: E402
 
+# DSpark verify blocks (2..8 tokens) through SM.moe_verify_stq: each expert decoded once for the block's tokens
+# routed to it instead of once per pair. Measured: 1.52 -> 1.22 ms a layer in a CUDA graph (real layer 0, ~23
+# experts for 42 pairs, as on generated text); greedy DSpark 19.1 -> 20.7 tok/s on code, the same tokens
+# (docs/stq-sm70.md). DSV41_VERIFY_GROUPED=0: the per-pair GEMV.
+VERIFY_GROUPED = os.environ.get("DSV41_VERIFY_GROUPED", "1") == "1"
+
 N_EXPERTS = 384
 PROJS = ("gate_proj", "up_proj", "down_proj")
 
@@ -327,14 +333,17 @@ class StqTier:
     def _gpu_moe(self, y, slots, weights, dev, limit):
         """y [T, D], slots [T, k] (bank slots, via lut), weights [T, k] -> fp16 [T, D].
 
-        Decode-sized calls (at most DECODE_PAIRS pairs: a step, a DSpark block) take the per-pair GEMV, with no
-        host sync, so they capture in a CUDA graph. Anything larger is a prefill chunk: its pairs are grouped
+        Decode-sized calls (at most DECODE_PAIRS pairs: a step, a DSpark block) need no host sync, so they capture
+        in a CUDA graph: a step takes the per-pair GEMV, a DSpark block the pairs grouped by expert on the device
+        (VERIFY_GROUPED). Anything larger is a prefill chunk: its pairs are grouped
         by expert on the host and each expert is decoded once per 8 of its pairs (moe_prefill_stq), in calls
         of at most `prefill_pairs` pairs to bound the scratch (~45 MB per 512 pairs)."""
         ex = self.ex[dev]
         y16 = y.to(torch.float16).contiguous()
         T, k = slots.shape
         if T * k <= self.DECODE_PAIRS:
+            if VERIFY_GROUPED and 1 < T <= SM.VERIFY_TOKENS:
+                return SM.moe_verify_stq(y16, slots, weights, ex, limit, splits=4)
             return SM.moe_forward_stq(y16, slots, weights, ex, limit, splits=self.splits)
         step = max(1, self.prefill_pairs // k)
         return torch.cat([SM.moe_prefill_stq(y16[i:i + step], slots[i:i + step], weights[i:i + step], ex, limit)

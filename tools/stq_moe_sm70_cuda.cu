@@ -394,6 +394,163 @@ __global__ void __launch_bounds__(128) stq_mma_rows(
   }
 }
 
+// Verify-sized calls (a DSpark block: T <= VT tokens, at most VMAX pairs): group the pairs by expert ON THE
+// DEVICE, so the call needs no host sync and captures in a CUDA graph like the per-pair path. One thread per pair.
+// An expert's pairs (in pair order) are cut into items of at most `per` pairs: pair p with rank j among its
+// expert's pairs belongs to item piece j / per, whose first pair is the item's leader. Items are numbered in
+// leader order and item i serves rows[i * per .. i * per + item_n[i]); blist / bcount list them by size (1..per
+// pairs) for stq_gemv_class. Negative slots (pairs this arena does not hold) join no item.
+// A block's 42 pairs land on ~23 experts on generated text (tools/verify_probe.py, 2026-12-03: 22.6-24.1 for
+// code, prose and reasoning), mostly one or two pairs an expert; that overlap is all the grouping can save.
+constexpr int VT = 8, VMAX = 64;
+__global__ void __launch_bounds__(VMAX) stq_group_pairs(const int* __restrict__ slots, int P, int per,
+                                                       int* __restrict__ item_slot, int* __restrict__ item_start,
+                                                       int* __restrict__ item_n, int* __restrict__ rows,
+                                                       int* __restrict__ blist, int* __restrict__ bcount) {
+  __shared__ int s[VMAX], rank[VMAX], lead[VMAX], lb[VMAX];
+  const int p = threadIdx.x;
+  s[p] = p < P ? slots[p] : -1;
+  __syncthreads();
+  int j = 0, c = 0;  // this pair's rank among its expert's pairs, and the expert's pair count
+  if (s[p] >= 0)
+    for (int q = 0; q < P; ++q) {
+      const int same = s[q] == s[p];
+      if (q < p) j += same;
+      c += same;
+    }
+  rank[p] = j;
+  lead[p] = s[p] >= 0 && j % per == 0;
+  if (p < P) {
+    item_n[p] = 0;
+    item_start[p] = p * per;
+  }
+  __syncthreads();  // ranks, leaders and the zeroed counts are visible to the whole block
+  int ld = -1, it = 0;
+  if (s[p] >= 0) {
+    ld = p;  // this pair's item leader: the pair of its expert with rank per * (j / per)
+    for (int q = 0; q < p; ++q)
+      if (s[q] == s[p] && rank[q] == per * (j / per)) { ld = q; break; }
+    for (int q = 0; q < ld; ++q) it += lead[q];
+    rows[it * per + j % per] = p;
+    if (ld == p) {
+      item_slot[it] = s[p];
+      item_n[it] = min(per, c - j);
+    }
+  }
+  // the items by size, for one launch per size: blist[(n - 1) * P + k] is the k-th item of n pairs
+  lb[p] = ld == p ? min(per, c - j) - 1 : -1;
+  __syncthreads();
+  if (ld == p) {
+    int k = 0;
+    for (int q = 0; q < p; ++q) k += lb[q] == lb[p];
+    blist[lb[p] * P + k] = it;
+  }
+  if (p < per) {
+    int k = 0;
+    for (int q = 0; q < VMAX; ++q) k += lb[q] == p;
+    bcount[p] = k;
+  }
+}
+
+// The verify GEMV for one item of exactly TT pairs: stq_gemv_rows' loop, with no padding rows and a K split (S
+// slices, written in the [proj, s, p, n] layout stq_mid / stq_finish sum).
+template <int TT>
+__device__ __forceinline__ void verify_body(const half* __restrict__ xt, int P, int proj, int s, int S,
+                                            const int* __restrict__ prow, const uint32_t* __restrict__ base,
+                                            int n, bool wide, const Row& r, const int (&hi)[8], const int (&lo)[8],
+                                            const int (&sh)[8], int K, int N, int q, float* __restrict__ part) {
+  const int lane = threadIdx.x & 31, IT = K >> 4;
+  const half* x[TT];
+  int pr[TT];
+  #pragma unroll
+  for (int t = 0; t < TT; ++t) {
+    pr[t] = prow[t];
+    x[t] = xt + ((size_t)proj * P + pr[t]) * K + (lane & 3) * 2;
+  }
+  float acc[4][TT];
+  #pragma unroll
+  for (int i = 0; i < 4; ++i)
+    #pragma unroll
+    for (int t = 0; t < TT; ++t) acc[i][t] = 0.f;
+  const int it0 = (IT * s) / S, it1 = (IT * (s + 1)) / S;
+  for (int it = it0; it < it1; ++it) {
+    const uint32_t* st = base + (size_t)it * n;
+    const uint32_t w0 = lane < n ? __ldg(st + lane) : 0u;
+    const uint32_t w1 = (wide && lane + 32 < n) ? __ldg(st + 32 + lane) : 0u;
+    float2 fa[TT], fb[TT];
+    #pragma unroll
+    for (int t = 0; t < TT; ++t) {
+      fa[t] = __half22float2(__ldg(reinterpret_cast<const half2*>(x[t] + it * 16)));
+      fb[t] = __half22float2(__ldg(reinterpret_cast<const half2*>(x[t] + it * 16 + 8)));
+    }
+    #pragma unroll
+    for (int m = 0; m < 8; ++m) {
+      const uint32_t whi = fetch(w0, w1, hi[m], wide), wlo = fetch(w0, w1, lo[m], wide);
+      const float2 w = decode_pair(__funnelshift_r(wlo, whi, sh[m]) & 0xFFFFu, r);
+      float* a = acc[(m >> 2) * 2 + ((m >> 1) & 1)];
+      #pragma unroll
+      for (int t = 0; t < TT; ++t) {
+        const float2 xv = (m & 1) ? fb[t] : fa[t];
+        a[t] = fmaf(w.x, xv.x, fmaf(w.y, xv.y, a[t]));
+      }
+    }
+  }
+  #pragma unroll
+  for (int i = 0; i < 4; ++i)
+    #pragma unroll
+    for (int t = 0; t < TT; ++t) {
+      acc[i][t] += __shfl_xor_sync(FULL, acc[i][t], 1);
+      acc[i][t] += __shfl_xor_sync(FULL, acc[i][t], 2);
+    }
+  if ((lane & 3) == 0) {
+    const int c0 = lane >> 2;
+    #pragma unroll
+    for (int t = 0; t < TT; ++t) {
+      float* out = part + (((size_t)proj * S + s) * P + pr[t]) * N + q * 32;
+      out[c0] = acc[0][t] * PAIR_SCALE;
+      out[c0 + 8] = acc[1][t] * PAIR_SCALE;
+      out[16 + c0] = acc[2][t] * PAIR_SCALE;
+      out[24 + c0] = acc[3][t] * PAIR_SCALE;
+    }
+  }
+}
+
+// One size class of items (exactly TT pairs each), from stq_group_pairs' blist / bcount: block row y serves the
+// y-th item of that size. Measured on real layer 0, a 7-token block of ~23 experts in a CUDA graph (the per-pair
+// GEMV: 1.52 ms), the shapes tried before this one:
+//   * one TT = 8 for every item: 163 registers a thread (3 blocks an SM), 2.4 ms;
+//   * one launch per size class (TT 1, 2, 4, 8) on one stream: 0.40 + 0.37 + 0.32 + 0.13 ms one after another --
+//     a class of a few items cannot fill the card and each warp runs a long dependent loop;
+//   * one launch, each block switching to the body of its item's size: 1.46 ms (all blocks at the largest body's
+//     registers).
+// So the four classes run as four launches on four streams and overlap: 1.22 ms.
+template <int TT>
+__global__ void __launch_bounds__(WARPS * 32) stq_gemv_class(
+    const half* __restrict__ xt, int P, const int* __restrict__ item_slot, const int* __restrict__ item_start,
+    const int* __restrict__ rows, const int* __restrict__ blist, const int* __restrict__ bcount, Bank b0, Bank b1,
+    int K, int N, float* __restrict__ part, int S) {
+  const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+  const int Q = N >> 5, IT = K >> 4;
+  const int q = blockIdx.x * WARPS + warp, proj = blockIdx.z / S, s = blockIdx.z % S;
+  if (q >= Q || (int)blockIdx.y >= *bcount) return;
+  const int item = blist[blockIdx.y], slot = item_slot[item];
+  const Bank& b = proj ? b1 : b0;
+  const int n = b.nhw[slot], wc = n >> 1;
+  const Row r = kPair1[(n - 24) >> 1];
+  const bool wide = n > 32;
+  int hi[8], lo[8], sh[8];
+  #pragma unroll
+  for (int h = 0; h < 2; ++h)
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      tap(n, 4 * lane + j, hi[h * 4 + j], lo[h * 4 + j], sh[h * 4 + j]);
+      hi[h * 4 + j] += h * wc;
+      lo[h * 4 + j] += h * wc;
+    }
+  const uint32_t* base = b.words + b.off[slot] + (size_t)q * IT * n;
+  verify_body<TT>(xt, P, proj, s, S, rows + item_start[item], base, n, wide, r, hi, lo, sh, K, N, q, part);
+}
+
 // g, u = fp16(svh * H(sum_s part)); h = fp16(silu(min(g, L)) * clamp(u, -L, L));
 // xd[p] = fp16(H(h * suh_down)). Grid (I/128, P).
 // The routing weight is NOT applied here (unlike fp4_moe_sm70_cuda.cu's h): xd = H(h * suh) already sits
@@ -573,6 +730,72 @@ void moe_prefill_stq(torch::Tensor x, torch::Tensor slots, torch::Tensor wgt,
   C10_CUDA_KERNEL_LAUNCH_CHECK();
 }
 
+// Verify-sized moe_decode_stq (a DSpark block of T <= VT tokens): stq_group_pairs groups the pairs by expert on
+// the device into items of at most `per` (<= 4) pairs, then stq_gemv_class decodes each item's expert once for its
+// pairs, one launch per item size on side streams (forked from and joined back into the caller's stream, so a
+// CUDA graph captures them as parallel branches). Same outputs and `parts` contract as moe_decode_stq; no host
+// sync. Each class's grid has room for the most items of its size there can be; the empty rows return at once.
+// `part` [2 * S * P * max(I, D)] fp32, the item arrays (3 x int32 [P], rows [P * per]) and the size classes
+// (blist [per * P], bcount [per]) are caller-owned scratch.
+void moe_verify_stq(torch::Tensor x, torch::Tensor slots, torch::Tensor wgt,
+                    torch::Tensor gw, torch::Tensor goff, torch::Tensor gn, torch::Tensor gsuh, torch::Tensor gsvh,
+                    torch::Tensor uw, torch::Tensor uoff, torch::Tensor un, torch::Tensor usuh, torch::Tensor usvh,
+                    torch::Tensor dw, torch::Tensor doff, torch::Tensor dn, torch::Tensor dsuh, torch::Tensor dsvh,
+                    torch::Tensor xt, torch::Tensor xd, torch::Tensor part, torch::Tensor parts,
+                    torch::Tensor item_slot, torch::Tensor item_start, torch::Tensor item_n, torch::Tensor rows,
+                    torch::Tensor blist, torch::Tensor bcount, int64_t topk, double limit, int64_t S, int64_t per) {
+  const int P = slots.numel(), ntok = x.size(0), D = x.size(1), I = gsvh.size(1);
+  TORCH_CHECK(x.scalar_type() == torch::kHalf && x.is_contiguous(), "x must be contiguous fp16");
+  TORCH_CHECK(ntok <= VT && P <= VMAX, "verify calls: at most ", VT, " tokens and ", VMAX, " pairs");
+  TORCH_CHECK(per >= 1 && per <= 4, "items of 1 to 4 pairs");
+  TORCH_CHECK(part.numel() >= 2 * S * (int64_t)P * std::max(I, D), "part scratch too small");
+  TORCH_CHECK(item_slot.numel() >= P && item_start.numel() >= P && item_n.numel() >= P && rows.numel() >= P * per,
+              "item scratch too small");
+  TORCH_CHECK(blist.numel() >= per * P && bcount.numel() >= per, "size-class scratch too small");
+  const Bank g = bank(gw, goff, gn, gsuh, gsvh), u = bank(uw, uoff, un, usuh, usvh), d = bank(dw, doff, dn, dsuh, dsvh);
+  auto stream = at::cuda::getCurrentCUDAStream();
+  const int* sl = slots.data_ptr<int>();
+  float* pt = part.data_ptr<float>();
+  int *is = item_slot.data_ptr<int>(), *i0 = item_start.data_ptr<int>(), *in = item_n.data_ptr<int>();
+  int* rw = rows.data_ptr<int>();
+  const int s = (int)S;
+  int *bl = blist.data_ptr<int>(), *bc = bcount.data_ptr<int>();
+  stq_group_pairs<<<1, VMAX, 0, stream>>>(sl, P, (int)per, is, i0, in, rw, bl, bc);
+  stq_rotate_in<<<dim3(D / HAD, P, 2), HAD, 0, stream>>>(hp(x), D, (int)topk, sl, P, g.suh, u.suh, D, hpm(xt));
+  // side streams and fork/join events, one set per device, made once (a CUDA graph captures the fork and join)
+  static std::vector<at::cuda::CUDAStream> side[16];
+  static cudaEvent_t ev[16][5];
+  const int dev = x.get_device();
+  if (side[dev].empty()) {
+    for (int i = 0; i < 4; ++i) side[dev].push_back(at::cuda::getStreamFromPool(true, dev));
+    for (int i = 0; i < 5; ++i) cudaEventCreateWithFlags(&ev[dev][i], cudaEventDisableTiming);
+  }
+  auto gemv = [&](const half* xx, const Bank& b0, const Bank& b1, int K, int N, int nproj) {
+    const int gx = (N / 32 + WARPS - 1) / WARPS;
+    cudaEventRecord(ev[dev][4], stream);
+    for (int c = 0; c < per; ++c) {
+      cudaStream_t st = side[dev][c].stream();
+      cudaStreamWaitEvent(st, ev[dev][4], 0);
+      const dim3 grid(gx, std::max(1, P / (c + 1)), nproj * s);  // at most P / (c + 1) items of c + 1 pairs
+      const int *l = bl + c * P, *k = bc + c;
+      switch (c) {
+        case 0: stq_gemv_class<1><<<grid, WARPS * 32, 0, st>>>(xx, P, is, i0, rw, l, k, b0, b1, K, N, pt, s); break;
+        case 1: stq_gemv_class<2><<<grid, WARPS * 32, 0, st>>>(xx, P, is, i0, rw, l, k, b0, b1, K, N, pt, s); break;
+        case 2: stq_gemv_class<3><<<grid, WARPS * 32, 0, st>>>(xx, P, is, i0, rw, l, k, b0, b1, K, N, pt, s); break;
+        default: stq_gemv_class<4><<<grid, WARPS * 32, 0, st>>>(xx, P, is, i0, rw, l, k, b0, b1, K, N, pt, s); break;
+      }
+      cudaEventRecord(ev[dev][c], st);
+      cudaStreamWaitEvent(stream, ev[dev][c], 0);
+    }
+  };
+  gemv(hp(xt), g, u, D, I, 2);
+  stq_mid<<<dim3(I / HAD, P), HAD, 0, stream>>>(pt, s, sl, P, g.svh, u.svh, d.suh, I, (float)limit, hpm(xd));
+  gemv(hp(xd), d, d, I, D, 1);
+  stq_finish<<<dim3(D / HAD, P), HAD, 0, stream>>>(pt, s, sl, wgt.data_ptr<float>(), P, (int)topk, ntok, d.svh, D,
+                                                   parts.data_ptr<float>());
+  C10_CUDA_KERNEL_LAUNCH_CHECK();
+}
+
 // One projection on rows x [R, in] for pairs (slots [P], row p / rdiv): out [P, out] fp32 =
 // svh * H(H(x * suh) @ W). For tests and for the dense trunk later.
 void project_stq(torch::Tensor x, int64_t rdiv, torch::Tensor slots, torch::Tensor w, torch::Tensor off,
@@ -609,6 +832,7 @@ void decode_codewords(int64_t n, torch::Tensor out) {
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("moe_decode_stq", &moe_decode_stq);
   m.def("moe_prefill_stq", &moe_prefill_stq);
+  m.def("moe_verify_stq", &moe_verify_stq);
   m.def("project_stq", &project_stq);
   m.def("decode_tiles", &decode_tiles);
   m.def("decode_codewords", &decode_codewords);

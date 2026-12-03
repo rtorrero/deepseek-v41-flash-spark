@@ -452,7 +452,51 @@ routed GEMV decodes each expert once per (token, expert) pair (42 per layer) ins
 
 The loop with DSpark runs out of memory on cuda:3 (drafter + LoRA + per-pass rings). So llama-swap serves
 both models without it; `deepseek-v4.1-flash-stq-dspark` is there to try. What would make it pay: a verify
-MoE that decodes each expert once for all its pairs, inside the graph.
+MoE that decodes each expert once for all its pairs, inside the graph. That is the next section; it was not
+enough.
+
+## DSpark verify: each expert once per block (2026-12-03)
+
+`SM.moe_verify_stq` (engine/stq_tier.py routes every 2..8-token decode call to it; `DSV41_VERIFY_GROUPED=0` for
+the per-pair GEMV). `stq_group_pairs` groups the block's pairs by expert on the device -- no host sync, so it stays
+inside the decoder's CUDA graphs -- and `stq_gemv_class<1..4>` decodes each expert once for up to 4 of its pairs,
+one launch per item size on four side streams forked from and joined back into the layer's stream.
+
+How much there is to share, measured on generated text (`tools/verify_probe.py`): a 7-token window routes its 42
+pairs to 24.1 distinct experts on code, 22.7 on Spanish prose, 22.6 on reasoning. Mostly one or two pairs an
+expert, so at best ~45 % of the decode goes away.
+
+The kernel shapes tried, real layer 0, a block of ~23 experts in a CUDA graph (`tools/test_stq_moe_sm70.py` [8]):
+
+| verify MoE | ms a layer |
+| --- | --- |
+| per pair (what it was) | 1.52 |
+| prefill's item kernels as they are (TT buckets, no K split) | 2.05-2.46 |
+| one TT = 8 for every item (163 registers, 3 blocks an SM) | 2.4 |
+| one launch, each block switching to its item size's body | 1.46 |
+| one launch per item size, one after another | 1.27 |
+| **one launch per item size on four streams** | **1.18-1.22** |
+
+End to end, greedy, 200 tokens (`tools/spec_ab.py`, each arm its own process):
+
+| prompt | plain | DSpark per pair | DSpark grouped | tokens a block |
+| --- | --- | --- | --- | --- |
+| code | 23.3 tok/s | 19.1 | 20.7 | 2.74 |
+| prose (es) | 22.9 | 15.8 | 17.3 | 2.15 |
+| reasoning | 22.5 | 7.4 | 8.4 | 1.01 |
+
++8-13 % for DSpark, still below plain decoding. Grouped and per-pair DSpark emit the same 200 tokens on all
+three prompts; DSpark and plain agree on prose and reasoning, and on code for the first 108 tokens (a near-tie
+the 7-token verify resolves differently, with or without the grouping).
+
+Where a block's time goes (code prompt, `verify_probe.py`): draft 30 ms (eager: the drafter's experts span
+three cards, so it is not one graph), verify 113 ms before the grouping, of which ~61 ms is the routed MoE and
+~52 ms the rest (attention, trunk, glue on 7 rows; ~31 ms in a plain step). With ~2.2-2.7 tokens a block,
+DSpark only pays if the draft is captured too and the non-MoE part of the verify gets cheaper; a rough ceiling
+is ~27 tok/s on code and break-even on prose.
+
+Open: on the reasoning prompt the drafter is almost never accepted (1.01 tokens a block), though its text is
+ordinary terse thinking. Not looked into.
 
 ## Bench: STQ, STQ + loop, Qwen3.8-Flash-Next (2026-12-03)
 

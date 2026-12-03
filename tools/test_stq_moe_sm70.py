@@ -8,6 +8,9 @@
   [4] The whole routed MoE (top-6, a negative slot, duplicate slots) against the float64 expert.
   [5] With --pack: the same on real experts of layer 0, one from each rate group.
   [6] Cost: ms per top-6 call at T = 1 and the trellis bytes it streams, sweeping the K split.
+  [7] The prefill path (pairs grouped by expert on the host) against the per-pair path, and its cost.
+  [8] The DSpark verify path (moe_verify_stq: pairs grouped by expert on the device) against the per-pair path,
+      in a CUDA graph replayed on other routings, and its cost on block-like routing.
 
 Usage (on the V100 host):
     docker run --rm --gpus device=0 --user $(id -u):$(id -g) -e HOME=/tmp -e PYTHONDONTWRITEBYTECODE=1 \\
@@ -279,6 +282,111 @@ def bench(ex, rng, label):
         print(f"      T={T}: " + " | ".join(res), flush=True)
 
 
+def block_routing(rng, E, T=7, k=6, reuse=0.55):
+    """A DSpark block's routing: T tokens of k distinct experts, each pick reusing an expert an earlier token of
+    the block chose with probability `reuse`. 0.55 gives ~23 distinct experts per 42 pairs, the mean measured on
+    generated code, prose and reasoning (tools/verify_probe.py, 2026-12-03: 22.6-24.1)."""
+    seen, out = [], []
+    for _ in range(T):
+        row = []
+        while len(row) < k:
+            pool = [e for e in seen if e not in row]
+            e = int(rng.choice(pool)) if pool and rng.random() < reuse else int(rng.integers(E))
+            if e not in row:
+                row.append(e)
+        seen += [e for e in row if e not in seen]
+        out.append(row)
+    return np.array(out, dtype=np.int32)
+
+
+def test_verify(ex, rng, label):
+    """[8] the verify path (pairs grouped by expert on the device) against the per-pair path, in a CUDA graph,
+    and its cost on DSpark-block routing."""
+    print(f"[8] verify path (moe_verify_stq), {label}")
+    E = ex.gate.experts
+    cases = [("block routing", block_routing(rng, E)), ("T=1", block_routing(rng, E, T=1)),
+             ("T=8", block_routing(rng, E, T=8)),
+             ("all tokens on the same 6", np.tile(rng.choice(E, 6, replace=False).astype(np.int32), (7, 1))),
+             ("all distinct", rng.choice(E, 42, replace=False).astype(np.int32).reshape(7, 6))]
+    neg = block_routing(rng, E)
+    neg[2, 1] = -1
+    neg[4, 5] = -1
+    cases.append(("negative slots", neg))
+    for name, sl in cases:
+        T = sl.shape[0]
+        x = torch.randn((T, M.DIM), device=DEV).half()
+        slots = torch.from_numpy(sl).to(DEV)
+        wgt = torch.rand(sl.shape, device=DEV)
+        ref = M.moe_forward_stq(x, slots, wgt, ex, splits=1, return_parts=True)
+        for S, per in ((1, 2), (1, 4), (4, 4)):
+            got = M.moe_verify_stq(x, slots, wgt, ex, splits=S, per=per, return_parts=True)
+            torch.cuda.synchronize()
+            r = rel(got.cpu().numpy(), ref.cpu().numpy())
+            check(torch.isfinite(got).all().item() and r < 1e-3,
+                  f"{name}: {len(set(sl[sl >= 0].tolist()))} experts, S={S}, items of {per}: rel {r:.1e}")
+    # captured once, replayed on other routing: the grouping must follow the slots, not the capture
+    T = 7
+    x = torch.randn((T, M.DIM), device=DEV).half()
+    slots = torch.from_numpy(block_routing(rng, E)).to(DEV)
+    wgt = torch.rand((T, 6), device=DEV)
+    M.moe_verify_stq(x, slots, wgt, ex)
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        out = M.moe_verify_stq(x, slots, wgt, ex)
+    worst = 0.0
+    for _ in range(5):
+        slots.copy_(torch.from_numpy(block_routing(rng, E)).to(DEV))
+        g.replay()
+        torch.cuda.synchronize()
+        want = M.moe_forward_stq(x, slots, wgt, ex, splits=1)
+        worst = max(worst, rel(out.float().cpu().numpy(), want.float().cpu().numpy()))
+    check(worst < 1e-3, f"in a CUDA graph, replayed on 5 other routings: worst rel {worst:.1e}")
+    # cost on block routing
+    def timed(fn, reps=20):
+        fn()
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        for _ in range(reps):
+            fn()
+        torch.cuda.synchronize()
+        return (time.perf_counter() - t0) / reps * 1e3
+    wins = [torch.from_numpy(block_routing(rng, E)).to(DEV) for _ in range(12)]
+    w = torch.full((T, 6), 1 / 6, device=DEV)
+    res = {"per-pair S=4": np.mean([timed(lambda: M.moe_forward_stq(x, s, w, ex, splits=4)) for s in wins])}
+    for S in (4, 8):
+        res[f"grouped S={S}"] = np.mean([timed(lambda: M.moe_verify_stq(x, s, w, ex, splits=S)) for s in wins])
+    res["T=1 per-pair S=4"] = np.mean([timed(lambda: M.moe_forward_stq(x[:1].contiguous(), s[:1], w[:1], ex,
+                                                                    splits=4)) for s in wins])
+    print("      7-token blocks (eager, launch overhead included): "
+          + " | ".join(f"{k} {v:.3f} ms" for k, v in res.items()), flush=True)
+
+    def graphed(fn, routes):
+        # every routing's call captured in one graph, as the engine runs them: no launch or Python overhead
+        for r in routes:
+            fn(r)
+        torch.cuda.synchronize()
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            for r in routes:
+                fn(r)
+        g.replay()
+        torch.cuda.synchronize()
+        t0 = time.perf_counter()
+        for _ in range(10):
+            g.replay()
+        torch.cuda.synchronize()
+        return (time.perf_counter() - t0) / 10 / len(routes) * 1e3
+    res = {"per-pair S=4": graphed(lambda s: M.moe_forward_stq(x, s, w, ex, splits=4), wins)}
+    for S in (2, 4, 8):
+        res[f"grouped S={S}"] = graphed(lambda s: M.moe_verify_stq(x, s, w, ex, splits=S), wins)
+    res["T=1 per-pair S=4"] = graphed(lambda s: M.moe_forward_stq(x[:1].contiguous(), s[:1], w[:1], ex, splits=4),
+                                      wins)
+    nexp = np.mean([len(set(s.reshape(-1).tolist())) for s in wins])
+    print(f"      7-token blocks in a CUDA graph ({nexp:.1f} experts a block): "
+          + " | ".join(f"{k} {v:.3f} ms" for k, v in res.items()), flush=True)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--pack", help="the downloaded STQ pack (checks [5] and the real-layer bench)")
@@ -298,6 +406,7 @@ def main() -> int:
         ex = test_pack(args.pack, rng)
         bench(ex, rng, "real layer 0 (384 experts, mixed rates)")
         test_prefill(ex, rng, "real layer 0")
+        test_verify(ex, rng, "real layer 0")
     else:
         g3 = [synth_groups(rng, (24,) * 16, M.DIM, M.INTER), synth_groups(rng, (24,) * 16, M.DIM, M.INTER),
               synth_groups(rng, (24,) * 16, M.INTER, M.DIM)]
