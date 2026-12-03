@@ -4,8 +4,9 @@
         --engine-kwargs '{"stq_pack": ".../stq-1.75bpw", "layer_split": "11,10,10,9", "loop": ".../r4bp-000200"}'
 
 Implements server/engine_api.Engine: `generate` streams bursts of token ids. Plain decoding yields one token
-per step with temperature / top-p sampling (seeded when the request has a seed); with `spec` and a greedy
-request it streams DSpark's verified blocks instead (DSpark is greedy-only: SM70Engine.spec_iter).
+per step with temperature / top-p sampling (seeded when the request has a seed); with `spec` it streams
+DSpark's verified blocks instead, greedy or sampled (speculative sampling, SM70Engine.spec_iter: the same
+distribution as plain sampling). DSV41_SPEC_SAMPLE=0 keeps sampled requests on plain decoding.
 """
 
 from __future__ import annotations
@@ -24,6 +25,8 @@ for _p in (os.path.join(HERE, ".."), os.path.join(HERE, "..", "server")):
 
 from engine_api import Engine  # noqa: E402
 from engine.sm70_engine import SM70Engine  # noqa: E402
+
+SPEC_SAMPLE = os.environ.get("DSV41_SPEC_SAMPLE", "1") == "1"
 
 
 def _split(v):
@@ -70,18 +73,19 @@ class SM70ApiEngine(Engine):
             eng.decoder.use_graphs = True
             logits, t_prefill = eng.prefill(prompt_ids)
             n, t0 = 0, time.time()
-            spec = eng.spec and temperature <= 0
+            spec = eng.spec and (temperature <= 0 or SPEC_SAMPLE)
             acc: list = []
+            gen = None
+            if seed is not None:
+                gen = torch.Generator(device=logits.device)
+                gen.manual_seed(seed)
             try:
                 if spec:
-                    for burst in eng.spec_iter(prompt_ids, logits, max_tokens, stop, acc):
+                    for burst in eng.spec_iter(prompt_ids, logits, max_tokens, stop, acc, temperature=temperature,
+                                               top_p=top_p, gen=gen):
                         n += len(burst)
                         yield burst
                 else:
-                    gen = None
-                    if seed is not None:
-                        gen = torch.Generator(device=logits.device)
-                        gen.manual_seed(seed)
                     while n < max_tokens:
                         nxt = self._sample(logits[-1], temperature, top_p, gen)
                         n += 1

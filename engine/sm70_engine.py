@@ -354,16 +354,38 @@ class SM70Engine:
         torch.cuda.synchronize()
         return out, acc, time.time() - t0
 
-    def spec_iter(self, ids, logits, max_tokens, stop_ids, acc: list):
-        """Greedy DSpark: draft T-1 tokens after `tok`, verify [tok, drafts] in one block, keep the
-        longest agreeing prefix plus the verifier's own next token, roll the caches back to it.
-        Lossless: every emitted token is the verifier's argmax given the tokens before it.
+    @staticmethod
+    def probs(lg: torch.Tensor, temperature: float, top_p: float) -> torch.Tensor:
+        """The sampling distribution of logits rows [R, V]: softmax(lg / temperature), cut to the smallest
+        prefix of mass >= top_p (always at least one token) and renormalised."""
+        p = torch.softmax(lg.float() / temperature, -1)
+        if top_p < 1.0:
+            ps, ix = p.sort(-1, descending=True)
+            ps = ps * ((ps.cumsum(-1) - ps) < top_p)
+            p = torch.zeros_like(p).scatter_(-1, ix, ps)
+            p = p / p.sum(-1, keepdim=True)
+        return p
+
+    def spec_iter(self, ids, logits, max_tokens, stop_ids, acc: list, temperature: float = 0.0,
+                  top_p: float = 1.0, gen: torch.Generator | None = None):
+        """DSpark: draft T-1 tokens after `tok` (the drafter's greedy choices), verify [tok, drafts] in one block,
+        keep the accepted drafts plus one token of the verifier's, roll the caches back to it.
+        Greedy (temperature 0): a draft is accepted while it equals the verifier's argmax; every emitted token
+        is the verifier's argmax given the tokens before it.
+        Sampled: speculative sampling with a one-hot draft distribution -- draft i is accepted with probability
+        p_i(draft_i) (p = `probs` of the verifier's row i), the first rejected one is replaced by a sample of p_i
+        without the draft token, and if all are accepted a bonus token is sampled from the last row. Every
+        emitted token is then distributed exactly as plain sampling from the verifier would give.
         Yields each block's tokens as it is verified (the server streams them); `acc` gets the
         accepted-draft count of every block."""
         dec, c = self.spec_decoder, self.caches
         d0 = self.layer_dev[0]
         tv = dec.T
-        tok = int(logits[-1].argmax())
+        sample = temperature > 0
+        if sample:
+            tok = int(torch.multinomial(self.probs(logits[-1:], temperature, top_p), 1, generator=gen))
+        else:
+            tok = int(logits[-1].argmax())
         n_out = 1
         yield [tok]
         pos = len(ids)  # position of `tok`, not yet forwarded
@@ -374,11 +396,26 @@ class SM70Engine:
             block[1:].copy_(drafts)
             lg = dec.step(block, pos, self._engram_rows(block, pos))
             self.tier.end_step()
-            am = lg.argmax(-1)  # [tv] on the last GPU
-            n_acc = am[: tv - 1].eq(drafts).to(torch.int32).cumprod(0).sum()
-            v = torch.cat([n_acc.view(1).long(), am]).tolist()
-            a, cand = v[0], v[1:]
-            emitted = cand[: a + 1]  # the accepted drafts, then the verifier's token after them
+            if sample:
+                pr = self.probs(lg, temperature, top_p)  # [tv, V] on the last GPU
+                dr = drafts.long()
+                rows = torch.arange(tv - 1, device=pr.device)
+                pd = pr[rows, dr]
+                u = torch.rand(tv - 1, device=pr.device, generator=gen)
+                n_acc = (u < pd).to(torch.int32).cumprod(0).sum()
+                resid = pr.clone()
+                resid[rows, dr] = 0.0  # the residual max(p - onehot, 0); the last row stays p (bonus token)
+                resid = torch.where(resid.sum(-1, keepdim=True) > 0, resid, pr)  # p(draft) = 1: never used
+                fix = torch.multinomial(resid, 1, generator=gen).squeeze(1)
+                v = torch.cat([n_acc.view(1).long(), dr, fix]).tolist()
+                a = v[0]
+                emitted = v[1 : 1 + a] + [v[tv + a]]  # the accepted drafts, then the verifier's sample
+            else:
+                am = lg.argmax(-1)  # [tv] on the last GPU
+                n_acc = am[: tv - 1].eq(drafts).to(torch.int32).cumprod(0).sum()
+                v = torch.cat([n_acc.view(1).long(), am]).tolist()
+                a, cand = v[0], v[1:]
+                emitted = cand[: a + 1]  # the accepted drafts, then the verifier's token after them
             for j, t in enumerate(emitted):  # a stop token ends the block
                 if t in stop_ids:
                     emitted = emitted[: j + 1]
